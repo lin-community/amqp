@@ -39,6 +39,12 @@ pub const MIN_FRAME_MAX: U32 = 4096 as U32
 /// Default `frame-max` matching RabbitMQ's default (131072 bytes = 128 KiB).
 pub const DEFAULT_FRAME_MAX: U32 = 131072 as U32
 
+/// Hard upper bound on accepted/negotiated `frame-max` (16 MiB = 16,777,216 bytes).
+///
+/// AMQP encodes frame payload length in a 32-bit field, but buffering or allocating an
+/// attacker-declared multi-gigabyte frame is unsafe; values above this cap are rejected.
+pub const MAX_FRAME_MAX: U32 = 16777216 as U32
+
 /// BasicProperties bitmask flags (bits 15..2 in wire order).
 pub const PROP_CONTENT_TYPE: U16 = 0x8000 as U16
 pub const PROP_CONTENT_ENCODING: U16 = 0x4000 as U16
@@ -62,15 +68,15 @@ pub const DELIVERY_MODE_PERSISTENT: U8 = 2 as U8
 const MAX_FIELD_NESTING: I64 = 64
 
 // --- Byte & String Utilities ---
+//
+// TODO(AMQP-5): these local helpers duplicate `lin-community/bytes`
+// (`AppendString`, `ToStringBytes`, `FromStringBytes`, `EqualBytes`, `AppendRange`,
+// `AppendList`). `bytes` is not yet published to a registry and package path
+// dependencies are forbidden, so they stay in-package until `bytes` is released.
 
 /// Appends the raw bytes of `s` into `dst`.
 pub fun AppendStringBytes(dst: List[U8], s: String) {
-	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(s.ByteAt(i))
-		i += 1
-	}
+	PushStringBytes(dst, s)
 }
 
 /// Converts `bytes[start..end]` into a `String`, preserving all octets (`0x00..0xFF`).
@@ -133,6 +139,22 @@ fun PushStringBytes(dst: List[U8], s: String) {
 		dst.Push(s.ByteAt(i))
 		i += 1
 	}
+}
+
+/// Resolves a negotiated/provided `frame-max` into the effective wire frame byte limit.
+///
+/// `0` (AMQP "no specific limit") maps to `DEFAULT_FRAME_MAX`, values below
+/// `MIN_FRAME_MAX` are raised to the protocol minimum, and values above
+/// `MAX_FRAME_MAX` are clamped to the implementation's hard cap.
+pub fun EffectiveFrameMax(frameMax: U32) -> I64 {
+	var effective = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
+	if effective < MIN_FRAME_MAX as I64 {
+		effective = MIN_FRAME_MAX as I64
+	}
+	if effective > MAX_FRAME_MAX as I64 {
+		effective = MAX_FRAME_MAX as I64
+	}
+	effective
 }
 
 // --- Big-Endian Binary Integer & IEEE-754 Helpers ---
@@ -357,6 +379,25 @@ pub fun EncodeFrame(frame: Frame) -> List[U8] {
 	out
 }
 
+/// Appends the wire encoding of `frame` into `out`, rejecting frames whose wire size
+/// (including the 8-byte framing overhead) exceeds the effective `frameMax`.
+pub fun EncodeFrameIntoWithMax(out: List[U8], frame: Frame, frameMax: U32) -> Unit ! AmqpError {
+	let limit = EffectiveFrameMax(frameMax)
+	let totalLen = FRAME_OVERHEAD + frame.payload.Len()
+	if totalLen > limit {
+		return .Err(AmqpError.Protocol("amqp: frame size " + I64ToString(totalLen) + " exceeds frame-max " + I64ToString(limit)))
+	}
+	EncodeFrameInto(out, frame)
+	.Ok(.())
+}
+
+/// Encodes `frame` into a new wire byte list, rejecting frames larger than `frameMax`.
+pub fun EncodeFrameWithMax(frame: Frame, frameMax: U32) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	try EncodeFrameIntoWithMax(out, frame, frameMax)
+	.Ok(out)
+}
+
 /// Encodes the 8-byte AMQP 0-9-1 Heartbeat frame on channel 0.
 pub fun EncodeHeartbeatFrame() -> List[U8] {
 	let empty: List[U8] = []
@@ -366,9 +407,20 @@ pub fun EncodeHeartbeatFrame() -> List[U8] {
 /// Incrementally decodes one AMQP 0-9-1 frame starting at `offset` in `buf`.
 ///
 /// Returns `.Ok(.None)` when more bytes are required, `.Ok(.Some(.(frame, nextOffset)))`
-/// when a complete valid frame is decoded, or `.Err(...)` if the frame type is invalid
-/// or the trailing `0xCE` frame-end marker does not match.
+/// when a complete valid frame is decoded, or `.Err(...)` if the frame type is invalid,
+/// the declared frame exceeds the default `DEFAULT_FRAME_MAX` limit, or the trailing
+/// `0xCE` frame-end marker does not match. For a connection with negotiated `frame-max`,
+/// use `DecodeFrameWithMax`.
 pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpError {
+	DecodeFrameWithMax(buf, offset, DEFAULT_FRAME_MAX)
+}
+
+/// Incrementally decodes one AMQP 0-9-1 frame using an explicit `frameMax` byte limit.
+///
+/// The declared payload length is validated against the effective limit before waiting
+/// for the remaining bytes or slicing/allocating the payload, so malformed frames fail
+/// fast with an explicit protocol error instead of growing the read buffer unboundedly.
+pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct(Frame, I64) ! AmqpError {
 	if offset < 0 || offset > buf.Len() {
 		return .Err(AmqpError.Protocol("amqp: invalid frame decode offset"))
 	}
@@ -378,7 +430,11 @@ pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpErr
 	let chRes = try ReadU16BEAt(buf, offset + 1)
 	let sizeRes = try ReadU32BEAt(buf, offset + 3)
 	let payloadLen = sizeRes.0 as I64
-	let totalLen = 7 + payloadLen + 1
+	let totalLen = FRAME_OVERHEAD + payloadLen
+	let limit = EffectiveFrameMax(frameMax)
+	if totalLen > limit {
+		return .Err(AmqpError.Protocol("amqp: frame size " + I64ToString(totalLen) + " exceeds frame-max " + I64ToString(limit)))
+	}
 	if avail < totalLen { return .Ok(.None) }
 	let endByte = buf[offset + 7 + payloadLen]
 	if endByte != FRAME_END {
@@ -395,8 +451,8 @@ pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpErr
 /// avoiding intermediate `Frame` payload copies when assembling large multi-frame messages.
 pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameMax: U32) {
 	if body.Len() == 0 { return }
-	let effectiveMax = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
-	let maxPayload = if effectiveMax > FRAME_OVERHEAD { effectiveMax - FRAME_OVERHEAD } else { DEFAULT_FRAME_MAX as I64 - FRAME_OVERHEAD }
+	let effectiveMax = EffectiveFrameMax(frameMax)
+	let maxPayload = effectiveMax - FRAME_OVERHEAD
 	var off: I64 = 0
 	for off < body.Len() {
 		let end = if off + maxPayload > body.Len() { body.Len() } else { off + maxPayload }
@@ -418,8 +474,8 @@ pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameM
 pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Frame] {
 	let frames: List[Frame] = []
 	if body.Len() == 0 { return frames }
-	let effectiveMax = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
-	let maxPayload = if effectiveMax > FRAME_OVERHEAD { effectiveMax - FRAME_OVERHEAD } else { DEFAULT_FRAME_MAX as I64 - FRAME_OVERHEAD }
+	let effectiveMax = EffectiveFrameMax(frameMax)
+	let maxPayload = effectiveMax - FRAME_OVERHEAD
 	var off: I64 = 0
 	for off < body.Len() {
 		var end = off + maxPayload

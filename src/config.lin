@@ -70,6 +70,8 @@ def AmqpConfig {
 	}
 
 	/// Returns a copy with `frameMax` (bytes) set.
+	/// Values are normalized when used (`0` -> default, clamped to
+	/// `[MIN_FRAME_MAX, MAX_FRAME_MAX]`).
 
 	pub fun WithFrameMax(self, frameMax: U32) -> AmqpConfig {
 		var c = self
@@ -321,6 +323,9 @@ pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
 							.Some(n) => {
 								if n != 0 && n < MIN_FRAME_MAX as I64 {
 									return .Err(AmqpError.Client("amqp: frame_max must be 0 or >= 4096: " + v))
+								}
+								if n > MAX_FRAME_MAX as I64 {
+									return .Err(AmqpError.Client("amqp: frame_max exceeds maximum of " + I64ToString(MAX_FRAME_MAX as I64) + ": " + v))
 								}
 								cfg.frameMax = n as U32
 							}

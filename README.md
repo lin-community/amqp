@@ -6,7 +6,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and TCP client for the [Lin](
 
 - **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.net` gated behind `@file:When(BuildTarget.HAS_NET)`). No C/librabbitmq FFI required.
 - **Target-Independent AMQP 0-9-1 Binary Codec** (`src/codec.lin`, `src/methods.lin`, `src/config.lin`, `src/error.lin`):
-  - Protocol header (`AMQP\x00\x00\x09\x01`), wire framing (`Method=1`, `Header=2`, `Body=3`, `Heartbeat=8`) with strict `0xCE` frame-end marker validation, and multi-frame body splitting / reassembly respecting negotiated `frameMax`.
+  - Protocol header (`AMQP\x00\x00\x09\x01`), wire framing (`Method=1`, `Header=2`, `Body=3`, `Heartbeat=8`) with strict `0xCE` frame-end marker validation, bounded frame decoding/encoding (`DEFAULT_FRAME_MAX` 131072 default, `MIN_FRAME_MAX` 4096, `MAX_FRAME_MAX` 16 MiB hard cap; oversized declared frames fail fast before buffering), and multi-frame body splitting / reassembly respecting negotiated `frameMax`.
   - `ShortString`, `LongString`, `FieldValue` (`Bool`, `I8`/`I16`/`I32`/`I64`, `U8`/`U16`/`U32`, `F32`/`F64`, `LongString`, `ByteArray`, `Decimal`, `FieldArray`, `Timestamp`, nested `FieldTable`, `Void`) and ordered `FieldTable` codec (RabbitMQ / AMQP 0-9-1 errata type tags).
   - Full `BasicProperties` 16-bit presence bitmask codec (`contentType`, `contentEncoding`, `headers`, `deliveryMode`, `priority`, `correlationId`, `replyTo`, `expiration`, `messageId`, `timestamp`, `msgType`, `userId`, `appId`, `clusterId`).
   - Complete method codecs for `Connection.*`, `Channel.*`, `Exchange.*`, `Queue.*`, `Basic.*`, and RabbitMQ `Confirm.*` (`Confirm.Select` / `Confirm.SelectOk`) & `Basic.Nack`.
@@ -97,6 +97,8 @@ LIN_AMQP_TEST_URL="amqp://guest:guest@127.0.0.1:5672/%2F" lin test --no-cache -v
 ## Known Limitations
 
 - **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `AmqpConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
+- **Shared `bytes` helper migration (AMQP-5)**: `lin-community/bytes` is not yet published to the package registry, and this pure-Lin package must not carry a path dependency. The small internal byte/string helpers (`BytesToString`/`StringToBytes`/`BytesEqual`/`SliceBytes`/`PushBytes`) therefore remain local for now and are documented to switch to the registry `bytes` package after its release.
+- **Frame size cap**: inbound frames are validated against the negotiated `frameMax` (normalized to `[MIN_FRAME_MAX, MAX_FRAME_MAX]`, with `0` mapping to `DEFAULT_FRAME_MAX`). A peer declaring a frame larger than that is rejected with an `AmqpError.Protocol` error before the payload is buffered or allocated.
 
 ## License
 
