@@ -430,8 +430,8 @@ fun HasBit(bits: U8, mask: U8) -> Bool {
 // --- Method Encoder & Decoder ---
 
 /// Encodes an `AmqpMethod` into its method frame payload (`class-id`, `method-id`, arguments).
-pub fun EncodeMethod(method: AmqpMethod) -> List[U8] ! AmqpError {
-	let out: List[U8] = []
+/// Appends the binary encoding of `method` directly into `out`.
+pub fun EncodeMethodInto(out: List[U8], method: AmqpMethod) -> Unit ! AmqpError {
 	match method {
 		.ConnectionStart(a) => {
 			PushU16BE(out, CLASS_CONNECTION)
@@ -719,7 +719,25 @@ pub fun EncodeMethod(method: AmqpMethod) -> List[U8] ! AmqpError {
 			PushU16BE(out, METHOD_CONFIRM_SELECT_OK)
 		}
 	}
+	.Ok(.())
+}
+
+/// Encodes an `AmqpMethod` into a new payload byte list.
+pub fun EncodeMethod(method: AmqpMethod) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	try EncodeMethodInto(out, method)
 	.Ok(out)
+}
+
+/// Appends a complete `FrameType.Method` frame (header + encoded method payload + `0xCE`) into `out`
+/// using a single-pass placeholder header whose size field is backfilled after encoding.
+pub fun EncodeMethodFrameInto(out: List[U8], channel: U16, method: AmqpMethod) -> Unit ! AmqpError {
+	let start = out.Len()
+	PushFrameHeader(out, .Method, channel, 0)
+	try EncodeMethodInto(out, method)
+	try PutU32BEAt(out, start + 3, (out.Len() - start - 7) as U32)
+	out.Push(FRAME_END)
+	.Ok(.())
 }
 
 /// Encodes an `AmqpMethod` wrapped in a `FrameType.Method` wire frame for `channel`.

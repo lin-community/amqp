@@ -23,6 +23,7 @@ pub struct AmqpConfig {
 	pub heartbeat: U16
 	pub connectTimeoutMs: I64
 	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
 	pub locale: String
 	pub product: String
 }
@@ -41,6 +42,7 @@ def AmqpConfig {
 			heartbeat: DEFAULT_HEARTBEAT
 			connectTimeoutMs: 10000
 			readTimeoutMs: 30000
+			writeTimeoutMs: 30000
 			locale: "en_US"
 			product: "lin-amqp"
 		}
@@ -82,12 +84,19 @@ def AmqpConfig {
 		c
 	}
 
-	/// Returns a copy with `connectTimeoutMs` and `readTimeoutMs` set.
-
+	/// Returns a copy with `connectTimeoutMs` and `readTimeoutMs` set (and `writeTimeoutMs` matching `readTimeoutMs`).
 	pub fun WithTimeouts(self, connectTimeoutMs: I64, readTimeoutMs: I64) -> AmqpConfig {
 		var c = self
 		c.connectTimeoutMs = connectTimeoutMs
 		c.readTimeoutMs = readTimeoutMs
+		c.writeTimeoutMs = readTimeoutMs
+		c
+	}
+
+	/// Returns a copy with an explicit socket `writeTimeoutMs`.
+	pub fun WithWriteTimeoutMs(self, writeTimeoutMs: I64) -> AmqpConfig {
+		var c = self
+		c.writeTimeoutMs = writeTimeoutMs
 		c
 	}
 }

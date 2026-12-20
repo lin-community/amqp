@@ -64,6 +64,7 @@ pub struct PublisherConfirm {
 struct ChannelFrameQueue {
 	channelId: U16
 	frames: List[Frame]
+	head: I64
 }
 
 struct AmqpConnState {
@@ -87,9 +88,15 @@ struct AmqpChannelState {
 	confirmMode: Bool
 	nextPublishSeqNo: U64
 	deliveries: List[Delivery]
+	deliveryHead: I64
 	returns: List[ReturnedMessage]
 	confirms: List[PublisherConfirm]
+	confirmHead: I64
 }
+
+const AMQP_SEND_CHUNK_SIZE: I64 = 65536
+const READ_BUF_COMPACT_THRESHOLD: I64 = 65536
+const QUEUE_COMPACT_THRESHOLD: I64 = 64
 
 /// A RabbitMQ publisher confirmation (`Basic.Ack` or `Basic.Nack` from broker).
 
@@ -97,18 +104,37 @@ struct AmqpChannelState {
 
 // --- Low-Level Wire Transport Helpers ---
 
+fun SliceList[T](src: List[T], start: I64, end: I64) -> List[T] {
+	let out: List[T] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
 fun SendAllBytes(stream: net.TcpStream, bytes: List[U8]) -> Unit ! AmqpError {
-	let data = BytesToString(bytes)
-	var offset: I64 = 0
-	for offset < data.Len() {
-		let sent = match stream.Send(data.Slice(offset, data.Len())) {
-			.Ok(n) => n
-			.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e))
+	let total = bytes.Len()
+	if total == 0 { return .Ok(.()) }
+	var pos: I64 = 0
+	for pos < total {
+		let end = if pos + AMQP_SEND_CHUNK_SIZE < total { pos + AMQP_SEND_CHUNK_SIZE } else { total }
+		let chunk = BytesToStringRange(bytes, pos, end)
+		var off: I64 = 0
+		for off < chunk.Len() {
+			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
+			let sent = match stream.Send(piece) {
+				.Ok(n) => n
+				.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e))
+			}
+			if sent <= 0 {
+				return .Err(AmqpError.Client("amqp: socket closed during write"))
+			}
+			off += sent
 		}
-		if sent <= 0 {
-			return .Err(AmqpError.Client("amqp: socket closed during write"))
-		}
-		offset += sent
+		pos = end
 	}
 	.Ok(.())
 }
@@ -134,10 +160,8 @@ fun CompactReadBuf(conn: ^AmqpConnState) {
 		(*conn).readPos = 0
 		return
 	}
-	if pos >= 65536 {
-		let rem = SliceBytes((*conn).readBuf, pos, total)
-		(*conn).readBuf.Clear()
-		PushBytes((*conn).readBuf, rem)
+	if pos >= READ_BUF_COMPACT_THRESHOLD {
+		(*conn).readBuf = SliceBytes((*conn).readBuf, pos, total)
 		(*conn).readPos = 0
 	}
 }
@@ -158,11 +182,7 @@ fun ReadOneFrameFromWire(conn: ^AmqpConnState) -> Frame ! AmqpError {
 			(*conn).closed = true
 			return .Err(AmqpError.Client("amqp: connection closed by peer"))
 		}
-		var i: I64 = 0
-		for i < chunk.Len() {
-			(*conn).readBuf.Push(chunk.ByteAt(i))
-			i += 1
-		}
+		AppendStringBytes((*conn).readBuf, chunk)
 	}
 	.Err(AmqpError.Client("amqp: connection closed"))
 }
@@ -178,28 +198,36 @@ fun EnqueuePendingFrame(conn: ^AmqpConnState, frame: Frame) {
 		i += 1
 	}
 	let fs: List[Frame] = [frame]
-	qs.Push(ChannelFrameQueue{ channelId: frame.channel; frames: fs })
+	qs.Push(ChannelFrameQueue{ channelId: frame.channel; frames: fs; head: 0 })
+}
+
+fun CompactFrameQueueAt(qs: List[ChannelFrameQueue], idx: I64) {
+	let head = qs[idx].head
+	if head <= 0 { return }
+	let total = qs[idx].frames.Len()
+	if head >= total {
+		qs[idx].frames.Clear()
+		qs[idx].head = 0
+		return
+	}
+	if head >= QUEUE_COMPACT_THRESHOLD && head * 2 >= total {
+		qs[idx].frames = SliceList[Frame](qs[idx].frames, head, total)
+		qs[idx].head = 0
+	}
 }
 
 fun PopPendingFrame(conn: ^AmqpConnState, channelId: U16) -> ?Frame {
 	let qs = (*conn).pendingQueues
 	var i: I64 = 0
 	for i < qs.Len() {
-		if qs[i].channelId == channelId && qs[i].frames.Len() > 0 {
-			let first = qs[i].frames[0]
-			let rest: List[Frame] = []
-			var j: I64 = 1
-			for j < qs[i].frames.Len() {
-				rest.Push(qs[i].frames[j])
-				j += 1
+		if qs[i].channelId == channelId {
+			if qs[i].head < qs[i].frames.Len() {
+				let first = qs[i].frames[qs[i].head]
+				qs[i].head += 1
+				CompactFrameQueueAt(qs, i)
+				return .Some(first)
 			}
-			qs[i].frames.Clear()
-			var k: I64 = 0
-			for k < rest.Len() {
-				qs[i].frames.Push(rest[k])
-				k += 1
-			}
-			return .Some(first)
+			return .None
 		}
 		i += 1
 	}
@@ -310,6 +338,35 @@ fun BuildClientProperties(config: AmqpConfig) -> FieldTable {
 	props
 }
 
+/// Encodes `Basic.Publish` + Content Header + Body frames into a single wire buffer
+/// (single-pass encoding with in-place frame-length backfilling).
+pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8], frameMax: U32) -> List[U8] ! AmqpError {
+	let wire: List[U8] = []
+
+	// 1. Method frame (Basic.Publish) with placeholder frame size backfilled after encoding.
+	let methodStart = wire.Len()
+	PushFrameHeader(wire, .Method, channelId, 0)
+	try EncodeMethodInto(wire, .BasicPublish(BasicPublishArgs{
+		exchange: exchange
+		routingKey: routingKey
+		mandatory: mandatory
+		immediate: immediate
+	}))
+	try PutU32BEAt(wire, methodStart + 3, (wire.Len() - methodStart - 7) as U32)
+	wire.Push(FRAME_END)
+
+	// 2. Content Header frame with placeholder frame size backfilled after encoding.
+	let hdrStart = wire.Len()
+	PushFrameHeader(wire, .Header, channelId, 0)
+	try EncodeContentHeaderInto(wire, CLASS_BASIC, body.Len() as U64, props)
+	try PutU32BEAt(wire, hdrStart + 3, (wire.Len() - hdrStart - 7) as U32)
+	wire.Push(FRAME_END)
+
+	// 3. Content Body frames written directly into the same wire buffer.
+	EncodeBodyFramesInto(wire, channelId, body, frameMax)
+	.Ok(wire)
+}
+
 pub struct AmqpConn {
 	state: ^AmqpConnState
 }
@@ -333,8 +390,9 @@ def AmqpConn {
 		if config.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(config.readTimeoutMs)
 		}
-		if config.connectTimeoutMs > 0 {
-			stream.SetWriteTimeoutMs(config.connectTimeoutMs)
+		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+		if writeTimeout > 0 {
+			stream.SetWriteTimeoutMs(writeTimeout)
 		}
 		AmqpConn.FromStream(stream, config)
 	}
@@ -554,8 +612,10 @@ def AmqpConn {
 			confirmMode: false
 			nextPublishSeqNo: 0 as U64
 			deliveries: emptyDeliv
+			deliveryHead: 0
 			returns: emptyRet
 			confirms: emptyConf
+			confirmHead: 0
 		}
 		.Ok(AmqpChannel{ conn: conn; state: chState })
 	}
@@ -716,28 +776,63 @@ fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! 
 	.Err(AmqpError.Client("amqp: channel closed"))
 }
 
+// Compact consumed prefix entries when the cursor grows large enough to matter.
+fun CompactDeliveries(ch: ^AmqpChannelState) {
+	let total = (*ch).deliveries.Len()
+	let head = (*ch).deliveryHead
+	if head <= 0 { return }
+	if head >= total {
+		(*ch).deliveries.Clear()
+		(*ch).deliveryHead = 0
+		return
+	}
+	if head >= QUEUE_COMPACT_THRESHOLD && head * 2 >= total {
+		(*ch).deliveries = SliceList[Delivery]((*ch).deliveries, head, total)
+		(*ch).deliveryHead = 0
+	}
+}
+
+fun CompactConfirms(ch: ^AmqpChannelState) {
+	let total = (*ch).confirms.Len()
+	let head = (*ch).confirmHead
+	if head <= 0 { return }
+	if head >= total {
+		(*ch).confirms.Clear()
+		(*ch).confirmHead = 0
+		return
+	}
+	if head >= QUEUE_COMPACT_THRESHOLD && head * 2 >= total {
+		(*ch).confirms = SliceList[PublisherConfirm]((*ch).confirms, head, total)
+		(*ch).confirmHead = 0
+	}
+}
+
 fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConfirm {
 	let cs = (*ch).confirms
-	var i: I64 = 0
+	let head = (*ch).confirmHead
+	var i = head
 	for i < cs.Len() {
 		let c = cs[i]
 		let matched = if c.multiple { c.deliveryTag >= targetSeqNo } else { c.deliveryTag == targetSeqNo }
 		if matched {
 			// Remove single-tag confirms (or multiple-tag confirms whose tag == targetSeqNo).
 			if !c.multiple || c.deliveryTag == targetSeqNo {
-				let rest: List[PublisherConfirm] = []
-				var j: I64 = 0
-				for j < cs.Len() {
-					if j != i {
-						rest.Push(cs[j])
+				if i == head {
+					// Fast O(1) path: in-order confirmation at the queue head.
+					(*ch).confirmHead = head + 1
+					CompactConfirms(ch)
+				} else {
+					// Preserve ordering for out-of-order removals by rebuilding only the active range.
+					let kept: List[PublisherConfirm] = []
+					var j = head
+					for j < cs.Len() {
+						if j != i {
+							kept.Push(cs[j])
+						}
+						j += 1
 					}
-					j += 1
-				}
-				cs.Clear()
-				var k: I64 = 0
-				for k < rest.Len() {
-					cs.Push(rest[k])
-					k += 1
+					(*ch).confirms = kept
+					(*ch).confirmHead = 0
 				}
 			}
 			return .Some(c)
@@ -749,20 +844,10 @@ fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConf
 
 fun PopQueuedDelivery(ch: ^AmqpChannelState) -> ?Delivery {
 	let ds = (*ch).deliveries
-	if ds.Len() == 0 { return .None }
-	let first = ds[0]
-	let rest: List[Delivery] = []
-	var i: I64 = 1
-	for i < ds.Len() {
-		rest.Push(ds[i])
-		i += 1
-	}
-	ds.Clear()
-	var j: I64 = 0
-	for j < rest.Len() {
-		ds.Push(rest[j])
-		j += 1
-	}
+	if (*ch).deliveryHead >= ds.Len() { return .None }
+	let first = ds[(*ch).deliveryHead]
+	(*ch).deliveryHead += 1
+	CompactDeliveries(ch)
 	.Some(first)
 }
 
@@ -970,27 +1055,8 @@ def AmqpChannel {
 			seqNo = (*self.state).nextPublishSeqNo
 		}
 
-		// Assemble Method + Header + Body frames into one contiguous wire write for efficiency.
-		let wire: List[U8] = []
-		let pubFrame = try EncodeMethodFrame(chId, .BasicPublish(BasicPublishArgs{
-			exchange: exchange
-			routingKey: routingKey
-			mandatory: mandatory
-			immediate: immediate
-		}))
-		PushBytes(wire, EncodeFrame(pubFrame))
-
-		let hdrPayload = try EncodeContentHeader(CLASS_BASIC, body.Len() as U64, props)
-		let hdrFrame = Frame{ frameType: .Header; channel: chId; payload: hdrPayload }
-		PushBytes(wire, EncodeFrame(hdrFrame))
-
-		let bodyFrames = SplitBodyFrames(chId, body, frameMax)
-		var i: I64 = 0
-		for i < bodyFrames.Len() {
-			PushBytes(wire, EncodeFrame(bodyFrames[i]))
-			i += 1
-		}
-
+		// Assemble Method + Header + Body frames directly into one preallocated wire buffer.
+		let wire = try EncodePublishBytes(chId, exchange, routingKey, mandatory, immediate, props, body, frameMax)
 		try SendAllBytes((*self.conn).stream, wire)
 		.Ok(seqNo)
 	}

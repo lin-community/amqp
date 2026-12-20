@@ -94,6 +94,10 @@ To run the optional live RabbitMQ integration test against a local broker (e.g. 
 LIN_AMQP_TEST_URL="amqp://guest:guest@127.0.0.1:5672/%2F" lin test --no-cache -v
 ```
 
+## Known Limitations
+
+- **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `AmqpConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
+
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.

@@ -63,25 +63,37 @@ const MAX_FIELD_NESTING: I64 = 64
 
 // --- Byte & String Utilities ---
 
-/// Converts a raw byte list into a `String`, preserving all octets (`0x00..0xFF`).
-pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
+/// Appends the raw bytes of `s` into `dst`.
+pub fun AppendStringBytes(dst: List[U8], s: String) {
+	let n = s.Len()
 	var i: I64 = 0
-	for i < bytes.Len() {
+	for i < n {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+/// Converts `bytes[start..end]` into a `String`, preserving all octets (`0x00..0xFF`).
+pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > bytes.Len() { bytes.Len() } else { end }
+	for i < limit {
 		sb.AppendByte(bytes[i])
 		i += 1
 	}
 	sb.Build()
 }
 
+/// Converts a raw byte list into a `String`, preserving all octets (`0x00..0xFF`).
+pub fun BytesToString(bytes: List[U8]) -> String {
+	BytesToStringRange(bytes, 0, bytes.Len())
+}
+
 /// Converts a `String` into a `List[U8]` containing its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
 	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	AppendStringBytes(out, s)
 	out
 }
 
@@ -172,6 +184,28 @@ fun PushU32BE(buf: List[U8], v: U32) {
 	buf.Push((v >> 16 as U32 & 0xFF as U32) as U8)
 	buf.Push((v >> 8 as U32 & 0xFF as U32) as U8)
 	buf.Push((v & 0xFF as U32) as U8)
+}
+
+/// Overwrites a big-endian `U32` at byte offset `off` in an existing buffer `buf`.
+pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Unit ! AmqpError {
+	if off < 0 || off + 4 > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: PutU32BEAt offset out of bounds"))
+	}
+	buf[off] = (v >> 24 as U32 & 0xFF as U32) as U8
+	buf[off + 1] = (v >> 16 as U32 & 0xFF as U32) as U8
+	buf[off + 2] = (v >> 8 as U32 & 0xFF as U32) as U8
+	buf[off + 3] = (v & 0xFF as U32) as U8
+	.Ok(.())
+}
+
+/// Reserves a big-endian `U32` length placeholder at the end of `buf`, returning its offset.
+fun ReserveU32BE(buf: List[U8]) -> I64 {
+	let pos = buf.Len()
+	buf.Push(0 as U8)
+	buf.Push(0 as U8)
+	buf.Push(0 as U8)
+	buf.Push(0 as U8)
+	pos
 }
 
 fun PushI32BE(buf: List[U8], v: I32) {
@@ -302,13 +336,24 @@ pub struct Frame {
 }
 
 /// Encodes a single `Frame` with its 7-byte header and trailing `0xCE` frame-end marker.
-pub fun EncodeFrame(frame: Frame) -> List[U8] {
-	let out: List[U8] = []
-	out.Push(frame.frameType.ToU8())
-	PushU16BE(out, frame.channel)
-	PushU32BE(out, frame.payload.Len() as U32)
+/// Appends a complete AMQP frame header (1-byte type + 2-byte channel + 4-byte payload size) to `out`.
+pub fun PushFrameHeader(out: List[U8], frameType: FrameType, channel: U16, payloadLen: I64) {
+	out.Push(frameType.ToU8())
+	PushU16BE(out, channel)
+	PushU32BE(out, payloadLen as U32)
+}
+
+/// Appends the wire encoding of `frame` (header + payload + `0xCE` frame-end) directly into `out`.
+pub fun EncodeFrameInto(out: List[U8], frame: Frame) {
+	PushFrameHeader(out, frame.frameType, frame.channel, frame.payload.Len())
 	PushBytes(out, frame.payload)
 	out.Push(FRAME_END)
+}
+
+/// Encodes `frame` into a new wire byte list.
+pub fun EncodeFrame(frame: Frame) -> List[U8] {
+	let out: List[U8] = []
+	EncodeFrameInto(out, frame)
 	out
 }
 
@@ -344,6 +389,26 @@ pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpErr
 	}
 	let payload = SliceBytes(buf, offset + 7, offset + 7 + payloadLen)
 	.Ok(.Some(.(Frame{ frameType: ftype; channel: chRes.0; payload: payload }, offset + totalLen)))
+}
+
+/// Appends a `FrameType.Body` frame header for `payloadLen` bytes of `body` directly into `out`,
+/// avoiding intermediate `Frame` payload copies when assembling large multi-frame messages.
+pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameMax: U32) {
+	if body.Len() == 0 { return }
+	let effectiveMax = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
+	let maxPayload = if effectiveMax > FRAME_OVERHEAD { effectiveMax - FRAME_OVERHEAD } else { DEFAULT_FRAME_MAX as I64 - FRAME_OVERHEAD }
+	var off: I64 = 0
+	for off < body.Len() {
+		let end = if off + maxPayload > body.Len() { body.Len() } else { off + maxPayload }
+		PushFrameHeader(out, .Body, channel, end - off)
+		var i = off
+		for i < end {
+			out.Push(body[i])
+			i += 1
+		}
+		out.Push(FRAME_END)
+		off = end
+	}
 }
 
 /// Splits a message body into one or more `FrameType.Body` frames respecting `frameMax`.
@@ -404,18 +469,14 @@ pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
 /// Decodes an AMQP 0-9-1 `short-string` starting at `offset`.
 pub fun DecodeShortString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
 	let lenRes = try ReadU8At(buf, offset)
-	let slen = lenRes.0 as I64
-	let start = lenRes.1
-	if start + slen > buf.Len() {
-		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading short-string"))
+	return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "short-string")
+}
+
+fun DecodeStringBody(buf: List[U8], slen: I64, start: I64, label: String) -> struct(String, I64) ! AmqpError {
+	if slen < 0 || start + slen > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading " + label))
 	}
-	let sb = StringBuilder.New()
-	var i = start
-	for i < start + slen {
-		sb.AppendByte(buf[i])
-		i += 1
-	}
-	.Ok(.(sb.Build(), start + slen))
+	.Ok(.(BytesToStringRange(buf, start, start + slen), start + slen))
 }
 
 /// Encodes an AMQP 0-9-1 `long-string` (4-byte big-endian length + bytes).
@@ -433,18 +494,7 @@ pub fun EncodeLongBytes(buf: List[U8], bs: List[U8]) {
 /// Decodes an AMQP 0-9-1 `long-string` starting at `offset`.
 pub fun DecodeLongString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
 	let lenRes = try ReadU32BEAt(buf, offset)
-	let slen = lenRes.0 as I64
-	let start = lenRes.1
-	if slen < 0 || start + slen > buf.Len() {
-		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string"))
-	}
-	let sb = StringBuilder.New()
-	var i = start
-	for i < start + slen {
-		sb.AppendByte(buf[i])
-		i += 1
-	}
-	.Ok(.(sb.Build(), start + slen))
+	return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "long-string")
 }
 
 /// Decodes an AMQP 0-9-1 `long-string` into raw bytes starting at `offset`.
@@ -687,14 +737,14 @@ fun EncodeFieldValueInto(buf: List[U8], val: FieldValue, depth: I64) -> Unit ! A
 		}
 		.FieldArray(items) => {
 			buf.Push(b'A')
-			let body: List[U8] = []
+			let lenPos = ReserveU32BE(buf)
+			let bodyStart = buf.Len()
 			var i: I64 = 0
 			for i < items.Len() {
-				try EncodeFieldValueInto(body, items[i], depth + 1)
+				try EncodeFieldValueInto(buf, items[i], depth + 1)
 				i += 1
 			}
-			PushU32BE(buf, body.Len() as U32)
-			PushBytes(buf, body)
+			try PutU32BEAt(buf, lenPos, (buf.Len() - bodyStart) as U32)
 		}
 		.Timestamp(ts) => {
 			buf.Push(b'T')
@@ -711,21 +761,22 @@ fun EncodeFieldValueInto(buf: List[U8], val: FieldValue, depth: I64) -> Unit ! A
 	.Ok(.())
 }
 
-/// Encodes a `FieldTable` (4-byte byte length followed by entries) into `buf`.
+/// Encodes a `FieldTable` (4-byte byte length followed by entries) into `buf`,
+/// reserving the length prefix up front and backfilling it after writing entries in place.
 pub fun EncodeFieldTableInto(buf: List[U8], tbl: FieldTable, depth: I64) -> Unit ! AmqpError {
 	if depth > MAX_FIELD_NESTING {
 		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
 	}
-	let body: List[U8] = []
+	let lenPos = ReserveU32BE(buf)
+	let bodyStart = buf.Len()
 	var i: I64 = 0
 	for i < tbl.entries.Len() {
 		let e = tbl.entries[i]
-		try EncodeShortString(body, e.key)
-		try EncodeFieldValueInto(body, e.value, depth + 1)
+		try EncodeShortString(buf, e.key)
+		try EncodeFieldValueInto(buf, e.value, depth + 1)
 		i += 1
 	}
-	PushU32BE(buf, body.Len() as U32)
-	PushBytes(buf, body)
+	try PutU32BEAt(buf, lenPos, (buf.Len() - bodyStart) as U32)
 	.Ok(.())
 }
 
@@ -1059,9 +1110,8 @@ pub struct ContentHeader {
 	pub properties: BasicProperties
 }
 
-/// Encodes a Content Header payload for `classId` (typically `60` for Basic), `bodySize`, and `props`.
-pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties) -> List[U8] ! AmqpError {
-	let out: List[U8] = []
+/// Appends a Content Header payload for `classId`, `bodySize`, and `props` directly into `out`.
+pub fun EncodeContentHeaderInto(out: List[U8], classId: U16, bodySize: U64, props: BasicProperties) -> Unit ! AmqpError {
 	PushU16BE(out, classId)
 	PushU16BE(out, 0 as U16)
 	PushU64BE(out, bodySize)
@@ -1109,6 +1159,13 @@ pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties)
 	if let .Some(v) = props.clusterId {
 		try EncodeShortString(out, v)
 	}
+	.Ok(.())
+}
+
+/// Encodes a Content Header payload for `classId` (typically `60` for Basic), `bodySize`, and `props`.
+pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	try EncodeContentHeaderInto(out, classId, bodySize, props)
 	.Ok(out)
 }
 

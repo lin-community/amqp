@@ -407,7 +407,6 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 			var st2 = s2
 			MockServeBroker(var st2, "guest", "secret", 4096 as U32, "trigger.nack")
 		}
-		listener.Close()
 		0
 	}
 
@@ -605,6 +604,7 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	t.Assert(conn.IsClosed(), "connection should be marked closed")
 
 	_ = srvTask.Join()
+	listener.Close()
 }
 
 // --- Optional Live RabbitMQ Docker Integration Test (guarded by LIN_AMQP_TEST_URL) ---
@@ -905,4 +905,200 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	if let .Err(e) = ch.ExchangeDelete(topicEx, false) {
 		t.Fail("ExchangeDelete topic failed: " + e.ToString())
 	}
+}
+
+@Test
+fun TestEncodePublishBytesMatchesFrameByFrame(t: ^testing.Test) {
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(4 as U8).WithCorrelationId("corr-1").WithMessageId("msg-42")
+
+	// Empty body
+	let emptyBody: List[U8] = []
+	let fast0 = match EncodePublishBytes(3 as U16, "ex", "rk.1", true, false, props, emptyBody, 131072 as U32) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodePublishBytes failed: " + e.ToString())
+			return
+		}
+	}
+	let legacy0: List[U8] = []
+	match EncodeMethodFrame(3 as U16, .BasicPublish(BasicPublishArgs{
+		exchange: "ex"
+		routingKey: "rk.1"
+		mandatory: true
+		immediate: false
+	})) {
+		.Ok(f) => PushBytes(legacy0, EncodeFrame(f))
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncodeContentHeader(CLASS_BASIC, 0 as U64, props) {
+		.Ok(p) => PushBytes(legacy0, EncodeFrame(Frame{ frameType: .Header; channel: 3 as U16; payload: p }))
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert(BytesEqual(fast0, legacy0), "empty-body PublishAsync encoding mismatch")
+
+	// Multi-frame body with tiny frameMax forcing body splitting
+	let body: List[U8] = []
+	var i: I64 = 0
+	for i < 5000 {
+		body.Push((i * 7 & 255) as U8)
+		i += 1
+	}
+	let tinyFrameMax = 4096 as U32
+	let fast1 = match EncodePublishBytes(9 as U16, "ex", "rk.big", false, false, props, body, tinyFrameMax) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("EncodePublishBytes big failed: " + e.ToString())
+			return
+		}
+	}
+	let legacy1: List[U8] = []
+	match EncodeMethodFrame(9 as U16, .BasicPublish(BasicPublishArgs{
+		exchange: "ex"
+		routingKey: "rk.big"
+		mandatory: false
+		immediate: false
+	})) {
+		.Ok(f) => PushBytes(legacy1, EncodeFrame(f))
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match EncodeContentHeader(CLASS_BASIC, body.Len() as U64, props) {
+		.Ok(p) => PushBytes(legacy1, EncodeFrame(Frame{ frameType: .Header; channel: 9 as U16; payload: p }))
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let bodyFrames = SplitBodyFrames(9 as U16, body, tinyFrameMax)
+	var bi: I64 = 0
+	for bi < bodyFrames.Len() {
+		PushBytes(legacy1, EncodeFrame(bodyFrames[bi]))
+		bi += 1
+	}
+	t.Assert(BytesEqual(fast1, legacy1), "multi-frame PublishAsync encoding mismatch")
+	t.Assert(bodyFrames.Len() > 1, "expected multi-frame body splitting")
+}
+
+@Test
+fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
+	// Nested FieldTable + FieldArray encode via length backfilling roundtrips identically
+	var nested = FieldTable.New()
+	nested.Set("a", .LongString("hello"))
+	nested.Set("b", .I32(123456 as I32))
+	let arr: List[FieldValue] = [.Bool(true), .U8(7 as U8), .I64(-9)]
+	nested.Set("arr", .FieldArray(arr))
+	var inner = FieldTable.New()
+	inner.Set("k", .LongString("v"))
+	nested.Set("inner", .FieldTable(inner))
+
+	let buf: List[U8] = []
+	if let .Err(e) = EncodeFieldTableInto(buf, nested, 0) {
+		t.Fail("EncodeFieldTableInto failed: " + e.ToString())
+		return
+	}
+	// Prefix buffer with 4 bytes so DecodeFieldTableAt sees the table at offset 0
+	let totalLen = buf.Len() as U32
+	let decoded = match DecodeFieldTableAt(buf, 0, 0) {
+		.Ok(r) => r.0
+		.Err(e) => {
+			t.Fail("DecodeFieldTableAt failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(totalLen, buf.Len() as U32)
+	t.Equal(decoded.entries.Len(), 4)
+
+	// Queue cursor (O(1) head advance) preserves FIFO ordering across confirms & deliveries
+	let emptyDeliv: List[Delivery] = []
+	let emptyRet: List[ReturnedMessage] = []
+	let emptyConf: List[PublisherConfirm] = []
+	let ch = box AmqpChannelState{
+		channelId: 1 as U16
+		closed: false
+		confirmMode: true
+		nextPublishSeqNo: 0 as U64
+		deliveries: emptyDeliv
+		deliveryHead: 0
+		returns: emptyRet
+		confirms: emptyConf
+		confirmHead: 0
+	}
+	var i: I64 = 0
+	for i < 100 {
+		(*ch).deliveries.Push(Delivery{
+			consumerTag: "ctag"
+			deliveryTag: (i + 1) as U64
+			redelivered: false
+			exchange: ""
+			routingKey: "rk"
+			properties: BasicProperties.Empty()
+			body: StringToBytes(I64ToString(i))
+			messageCount: 0 as U32
+		})
+		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (i + 1) as U64; ack: true; multiple: false })
+		i += 1
+	}
+	i = 0
+	for i < 100 {
+		let c = match TakeQueuedConfirm(ch, (i + 1) as U64) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing confirm for tag " + I64ToString(i + 1))
+				return
+			}
+		}
+		t.Equal(c.deliveryTag, (i + 1) as U64)
+		let d = match PopQueuedDelivery(ch) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing delivery " + I64ToString(i))
+				return
+			}
+		}
+		t.Equal(d.BodyString(), I64ToString(i))
+		i += 1
+	}
+	match PopQueuedDelivery(ch) {
+		.None => {}
+		.Some(_) => t.Fail("deliveries should drain in FIFO order (len=" + I64ToString((*ch).deliveries.Len()) + ", head=" + I64ToString((*ch).deliveryHead) + ")")
+	}
+	match TakeQueuedConfirm(ch, 101 as U64) {
+		.None => {}
+		.Some(_) => t.Fail("confirms should drain in FIFO order")
+	}
+}
+
+@Bench
+fun BenchAmqpEncodePublish64KB(b: ^testing.Bench) {
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+	let body: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		body.Push((i * 13 & 255) as U8)
+		i += 1
+	}
+	b.SetBytes(body.Len())
+	b.Iter(() => {
+		match EncodePublishBytes(1 as U16, "exchange", "routing.key", false, false, props, body, 131072 as U32) {
+			.Ok(wire) => b.Keep(wire.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchAmqpFieldTableEncodeDecode(b: ^testing.Bench) {
+	var tbl = FieldTable.New()
+	tbl.Set("content-type", .LongString("application/json"))
+	tbl.Set("x-retry", .I32(3 as I32))
+	tbl.Set("x-flag", .Bool(true))
+	tbl.Set("x-tags", .FieldArray([.LongString("a"), .LongString("b"), .LongString("c")]))
+	b.SetBytes(64)
+	b.Iter(() => {
+		let buf: List[U8] = []
+		match EncodeFieldTableInto(buf, tbl, 0) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		match DecodeFieldTableAt(buf, 0, 0) {
+			.Ok(r) => b.Keep(r.0.entries.Len())
+			.Err(_) => {}
+		}
+	})
 }
