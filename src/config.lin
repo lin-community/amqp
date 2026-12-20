@@ -1,0 +1,341 @@
+//! AMQP 0-9-1 connection configuration (`AmqpConfig`) and URI parser (`ParseAmqpUrl`).
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// Default AMQP 0-9-1 TCP port (`5672`).
+pub const DEFAULT_AMQP_PORT: I64 = 5672
+
+/// Default maximum channel count requested by the client.
+pub const DEFAULT_CHANNEL_MAX: U16 = 2047 as U16
+
+/// Default heartbeat interval in seconds (`60`).
+pub const DEFAULT_HEARTBEAT: U16 = 60 as U16
+
+/// AMQP 0-9-1 client connection configuration.
+pub struct AmqpConfig {
+	pub host: String
+	pub port: I64
+	pub user: String
+	pub password: String
+	pub vhost: String
+	pub channelMax: U16
+	pub frameMax: U32
+	pub heartbeat: U16
+	pub connectTimeoutMs: I64
+	pub readTimeoutMs: I64
+	pub locale: String
+	pub product: String
+}
+
+def AmqpConfig {
+	/// Creates a default `AmqpConfig` (`127.0.0.1:5672`, `guest:guest`, vhost `"/"`).
+	pub fun Default() -> AmqpConfig {
+		AmqpConfig{
+			host: "127.0.0.1"
+			port: DEFAULT_AMQP_PORT
+			user: "guest"
+			password: "guest"
+			vhost: "/"
+			channelMax: DEFAULT_CHANNEL_MAX
+			frameMax: DEFAULT_FRAME_MAX
+			heartbeat: DEFAULT_HEARTBEAT
+			connectTimeoutMs: 10000
+			readTimeoutMs: 30000
+			locale: "en_US"
+			product: "lin-amqp"
+		}
+	}
+
+	/// Creates an `AmqpConfig` with explicit host, port, credentials, and virtual host.
+
+	pub fun New(host: String, port: I64, user: String, password: String, vhost: String) -> AmqpConfig {
+		var cfg = AmqpConfig.Default()
+		cfg.host = if host == "" { "127.0.0.1" } else { host }
+		cfg.port = if port <= 0 { DEFAULT_AMQP_PORT } else { port }
+		cfg.user = if user == "" { "guest" } else { user }
+		cfg.password = password
+		cfg.vhost = if vhost == "" { "/" } else { vhost }
+		cfg
+	}
+
+	/// Returns a copy with `heartbeat` (seconds) set.
+
+	pub fun WithHeartbeat(self, seconds: U16) -> AmqpConfig {
+		var c = self
+		c.heartbeat = seconds
+		c
+	}
+
+	/// Returns a copy with `frameMax` (bytes) set.
+
+	pub fun WithFrameMax(self, frameMax: U32) -> AmqpConfig {
+		var c = self
+		c.frameMax = frameMax
+		c
+	}
+
+	/// Returns a copy with `channelMax` set.
+
+	pub fun WithChannelMax(self, channelMax: U16) -> AmqpConfig {
+		var c = self
+		c.channelMax = channelMax
+		c
+	}
+
+	/// Returns a copy with `connectTimeoutMs` and `readTimeoutMs` set.
+
+	pub fun WithTimeouts(self, connectTimeoutMs: I64, readTimeoutMs: I64) -> AmqpConfig {
+		var c = self
+		c.connectTimeoutMs = connectTimeoutMs
+		c.readTimeoutMs = readTimeoutMs
+		c
+	}
+}
+
+fun HexDigitValue(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+/// Decodes RFC 3986 percent-encoded bytes (e.g. `%2F` -> `/`).
+pub fun PercentDecode(s: String) -> String ! AmqpError {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'%' {
+			if i + 2 >= s.Len() {
+				return .Err(AmqpError.Client("amqp: invalid percent-encoding in URL: " + s))
+			}
+			let hi = HexDigitValue(s.ByteAt(i + 1))
+			let lo = HexDigitValue(s.ByteAt(i + 2))
+			if hi < 0 || lo < 0 {
+				return .Err(AmqpError.Client("amqp: invalid hex escape in URL: " + s))
+			}
+			sb.AppendByte((hi << 4 | lo) as U8)
+			i += 3
+		} else {
+			sb.AppendByte(b)
+			i += 1
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun ParsePositiveInt(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		let d = (b - b'0') as I64
+		if acc > 922337203685477580 { return .None }
+		acc = acc * 10 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun FindByte(s: String, target: U8, start: I64) -> I64 {
+	var i = start
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun FindLastByte(s: String, target: U8) -> I64 {
+	var i = s.Len() - 1
+	for i >= 0 {
+		if s.ByteAt(i) == target { return i }
+		i -= 1
+	}
+	-1
+}
+
+/// Parses an AMQP 0-9-1 URI (`amqp://[user[:pass]@]host[:port][/vhost][?params]`).
+///
+/// Follows the RabbitMQ URI specification, including percent-decoding of credentials
+/// and virtual hosts (e.g. `amqp://guest:guest@127.0.0.1:5672/%2F` -> vhost `"/"`,
+/// `amqp://user:pass@host/app` -> vhost `"app"`).
+///
+/// Supported query parameters: `heartbeat`, `channel_max`, `frame_max`,
+/// `connection_timeout` (ms), `read_timeout` (ms).
+pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
+	if url.StartsWith("amqps://") {
+		return .Err(AmqpError.Client("amqp: amqps:// (TLS) is not supported over plain std.net.TcpStream"))
+	}
+	if !url.StartsWith("amqp://") {
+		return .Err(AmqpError.Client("amqp: URL must start with amqp://"))
+	}
+
+	var cfg = AmqpConfig.Default()
+	var rest = url.Slice(7, url.Len())
+
+	// Split optional query string.
+	var query = ""
+	let qIdx = FindByte(rest, b'?', 0)
+	if qIdx >= 0 {
+		query = rest.Slice(qIdx + 1, rest.Len())
+		rest = rest.Slice(0, qIdx)
+	}
+
+	// Split authority and path.
+	var authority = rest
+	var pathPart = ""
+	var hasPath = false
+	let slashIdx = FindByte(rest, b'/', 0)
+	if slashIdx >= 0 {
+		authority = rest.Slice(0, slashIdx)
+		pathPart = rest.Slice(slashIdx + 1, rest.Len())
+		hasPath = true
+	}
+
+	// Parse optional userinfo (`user[:pass]@`).
+	var hostPort = authority
+	let atIdx = FindLastByte(authority, b'@')
+	if atIdx >= 0 {
+		let userInfo = authority.Slice(0, atIdx)
+		hostPort = authority.Slice(atIdx + 1, authority.Len())
+		let colonIdx = FindByte(userInfo, b':', 0)
+		if colonIdx >= 0 {
+			let rawUser = userInfo.Slice(0, colonIdx)
+			let rawPass = userInfo.Slice(colonIdx + 1, userInfo.Len())
+			cfg.user = try PercentDecode(rawUser)
+			cfg.password = try PercentDecode(rawPass)
+		} else {
+			cfg.user = try PercentDecode(userInfo)
+			cfg.password = ""
+		}
+	}
+
+	// Parse host[:port], supporting bracketed IPv6 literals like `[::1]:5672`.
+	if hostPort.Len() > 0 {
+		if hostPort.ByteAt(0) == b'[' {
+			let closeIdx = FindByte(hostPort, b']', 1)
+			if closeIdx < 0 {
+				return .Err(AmqpError.Client("amqp: unterminated IPv6 bracket in URL"))
+			}
+			cfg.host = hostPort.Slice(1, closeIdx)
+			if closeIdx + 1 < hostPort.Len() {
+				if hostPort.ByteAt(closeIdx + 1) != b':' {
+					return .Err(AmqpError.Client("amqp: invalid character after IPv6 host in URL"))
+				}
+				let portStr = hostPort.Slice(closeIdx + 2, hostPort.Len())
+				match ParsePositiveInt(portStr) {
+					.Some(p) => {
+						if p <= 0 || p > 65535 {
+							return .Err(AmqpError.Client("amqp: port out of range: " + portStr))
+						}
+						cfg.port = p
+					}
+					.None => return .Err(AmqpError.Client("amqp: invalid port in URL: " + portStr))
+				}
+			}
+		} else {
+			let colonIdx = FindLastByte(hostPort, b':')
+			if colonIdx >= 0 {
+				let h = hostPort.Slice(0, colonIdx)
+				if h.Len() > 0 {
+					cfg.host = h
+				}
+				let portStr = hostPort.Slice(colonIdx + 1, hostPort.Len())
+				if portStr.Len() > 0 {
+					match ParsePositiveInt(portStr) {
+						.Some(p) => {
+							if p <= 0 || p > 65535 {
+								return .Err(AmqpError.Client("amqp: port out of range: " + portStr))
+							}
+							cfg.port = p
+						}
+						.None => return .Err(AmqpError.Client("amqp: invalid port in URL: " + portStr))
+					}
+				}
+			} else {
+				cfg.host = hostPort
+			}
+		}
+	}
+
+	// Parse vhost path.
+	if hasPath {
+		if pathPart.Len() == 0 {
+			cfg.vhost = "/"
+		} else {
+			cfg.vhost = try PercentDecode(pathPart)
+		}
+	} else {
+		cfg.vhost = "/"
+	}
+
+	// Parse optional query parameters.
+	if query.Len() > 0 {
+		var start: I64 = 0
+		for start <= query.Len() {
+			var ampIdx = FindByte(query, b'&', start)
+			if ampIdx < 0 {
+				ampIdx = query.Len()
+			}
+			let pair = query.Slice(start, ampIdx)
+			if pair.Len() > 0 {
+				let eqIdx = FindByte(pair, b'=', 0)
+				if eqIdx > 0 {
+					let k = pair.Slice(0, eqIdx)
+					let v = try PercentDecode(pair.Slice(eqIdx + 1, pair.Len()))
+					if k == "heartbeat" {
+						match ParsePositiveInt(v) {
+							.Some(n) => {
+								if n > 65535 {
+									return .Err(AmqpError.Client("amqp: heartbeat out of range: " + v))
+								}
+								cfg.heartbeat = n as U16
+							}
+							.None => return .Err(AmqpError.Client("amqp: invalid heartbeat value: " + v))
+						}
+					} else if k == "channel_max" {
+						match ParsePositiveInt(v) {
+							.Some(n) => {
+								if n > 65535 {
+									return .Err(AmqpError.Client("amqp: channel_max out of range: " + v))
+								}
+								cfg.channelMax = n as U16
+							}
+							.None => return .Err(AmqpError.Client("amqp: invalid channel_max value: " + v))
+						}
+					} else if k == "frame_max" {
+						match ParsePositiveInt(v) {
+							.Some(n) => {
+								if n != 0 && n < MIN_FRAME_MAX as I64 {
+									return .Err(AmqpError.Client("amqp: frame_max must be 0 or >= 4096: " + v))
+								}
+								cfg.frameMax = n as U32
+							}
+							.None => return .Err(AmqpError.Client("amqp: invalid frame_max value: " + v))
+						}
+					} else if k == "connection_timeout" {
+						match ParsePositiveInt(v) {
+							.Some(n) => {
+								cfg.connectTimeoutMs = n
+							}
+							.None => return .Err(AmqpError.Client("amqp: invalid connection_timeout value: " + v))
+						}
+					} else if k == "read_timeout" {
+						match ParsePositiveInt(v) {
+							.Some(n) => {
+								cfg.readTimeoutMs = n
+							}
+							.None => return .Err(AmqpError.Client("amqp: invalid read_timeout value: " + v))
+						}
+					}
+				}
+			}
+			start = ampIdx + 1
+		}
+	}
+
+	.Ok(cfg)
+}

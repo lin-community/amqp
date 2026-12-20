@@ -1,0 +1,139 @@
+//! Structured AMQP 0-9-1 error types and reply-code constants.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+// Standard AMQP 0-9-1 reply codes (soft channel exceptions and hard connection exceptions).
+pub const REPLY_SUCCESS: U16 = 200 as U16
+pub const REPLY_CONTENT_TOO_LARGE: U16 = 311 as U16
+pub const REPLY_NO_ROUTE: U16 = 312 as U16
+pub const REPLY_NO_CONSUMERS: U16 = 313 as U16
+pub const REPLY_CONNECTION_FORCED: U16 = 320 as U16
+pub const REPLY_INVALID_PATH: U16 = 402 as U16
+pub const REPLY_ACCESS_REFUSED: U16 = 403 as U16
+pub const REPLY_NOT_FOUND: U16 = 404 as U16
+pub const REPLY_RESOURCE_LOCKED: U16 = 405 as U16
+pub const REPLY_PRECONDITION_FAILED: U16 = 406 as U16
+pub const REPLY_FRAME_ERROR: U16 = 501 as U16
+pub const REPLY_SYNTAX_ERROR: U16 = 502 as U16
+pub const REPLY_COMMAND_INVALID: U16 = 503 as U16
+pub const REPLY_CHANNEL_ERROR: U16 = 504 as U16
+pub const REPLY_UNEXPECTED_FRAME: U16 = 505 as U16
+pub const REPLY_RESOURCE_ERROR: U16 = 506 as U16
+pub const REPLY_NOT_ALLOWED: U16 = 530 as U16
+pub const REPLY_NOT_IMPLEMENTED: U16 = 540 as U16
+pub const REPLY_INTERNAL_ERROR: U16 = 541 as U16
+
+/// Classifies the origin of an `AmqpError`.
+pub enum AmqpErrorKind {
+	Client
+	Protocol
+	ConnectionClosed
+	ChannelClosed
+	AuthFailed
+	PublishNack
+}
+
+/// Structured error returned by AMQP 0-9-1 codecs and client operations.
+pub struct AmqpError {
+	pub kind: AmqpErrorKind
+	pub replyCode: U16
+	pub replyText: String
+	pub classId: U16
+	pub methodId: U16
+}
+
+def AmqpError {
+	/// Creates a client/transport/configuration error.
+	pub fun Client(msg: String) -> AmqpError {
+		AmqpError{
+			kind: .Client
+			replyCode: 0 as U16
+			replyText: msg
+			classId: 0 as U16
+			methodId: 0 as U16
+		}
+	}
+
+	/// Creates a wire-protocol framing or codec error.
+
+	pub fun Protocol(msg: String) -> AmqpError {
+		AmqpError{
+			kind: .Protocol
+			replyCode: REPLY_FRAME_ERROR
+			replyText: msg
+			classId: 0 as U16
+			methodId: 0 as U16
+		}
+	}
+
+	/// Creates an authentication failure error.
+
+	pub fun Auth(msg: String) -> AmqpError {
+		AmqpError{
+			kind: .AuthFailed
+			replyCode: REPLY_ACCESS_REFUSED
+			replyText: msg
+			classId: 10 as U16
+			methodId: 11 as U16
+		}
+	}
+
+	/// Creates a broker-initiated `Connection.Close` error.
+
+	pub fun ConnectionClosed(replyCode: U16, replyText: String, classId: U16, methodId: U16) -> AmqpError {
+		AmqpError{
+			kind: .ConnectionClosed
+			replyCode: replyCode
+			replyText: replyText
+			classId: classId
+			methodId: methodId
+		}
+	}
+
+	/// Creates a broker-initiated `Channel.Close` error.
+
+	pub fun ChannelClosed(replyCode: U16, replyText: String, classId: U16, methodId: U16) -> AmqpError {
+		AmqpError{
+			kind: .ChannelClosed
+			replyCode: replyCode
+			replyText: replyText
+			classId: classId
+			methodId: methodId
+		}
+	}
+
+	/// Creates a publisher-confirm negative acknowledgement error.
+
+	pub fun PublishNack(deliveryTag: U64) -> AmqpError {
+		AmqpError{
+			kind: .PublishNack
+			replyCode: 0 as U16
+			replyText: "amqp: broker nacked published message (seq=" + I64ToString(deliveryTag as I64) + ")"
+			classId: 60 as U16
+			methodId: 120 as U16
+		}
+	}
+
+	/// Returns `true` if this error represents a broker-sent connection or channel exception.
+
+	pub fun IsServerException(self) -> Bool {
+		match self.kind {
+			.ConnectionClosed => true
+			.ChannelClosed => true
+			_ => false
+		}
+	}
+
+	/// Formats this error into a human-readable diagnostic string.
+
+	pub fun ToString(self) -> String {
+		match self.kind {
+			.Client => self.replyText
+			.Protocol => self.replyText
+			.AuthFailed => "amqp auth error (" + I64ToString(self.replyCode as I64) + "): " + self.replyText
+			.PublishNack => self.replyText
+			.ConnectionClosed => "amqp connection closed (" + I64ToString(self.replyCode as I64) + ", " + I64ToString(self.classId as I64) + "." + I64ToString(self.methodId as I64) + "): " + self.replyText
+			.ChannelClosed => "amqp channel closed (" + I64ToString(self.replyCode as I64) + ", " + I64ToString(self.classId as I64) + "." + I64ToString(self.methodId as I64) + "): " + self.replyText
+		}
+	}
+}

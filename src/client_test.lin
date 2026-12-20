@@ -1,0 +1,908 @@
+//! Networked loopback mock AMQP 0-9-1 broker tests and optional live Docker RabbitMQ
+//! integration test (guarded by `LIN_AMQP_TEST_URL`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.os
+import std.testing
+
+struct MockStoredMsg {
+	exchange: String
+	routingKey: String
+	props: BasicProperties
+	body: List[U8]
+	redelivered: Bool
+}
+
+// --- In-Process Loopback Mock AMQP 0-9-1 Broker ---
+
+fun MockReadExact(stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+	for buf.Len() < need {
+		match stream.Recv(65536) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 { return false }
+				var i: I64 = 0
+				for i < chunk.Len() {
+					buf.Push(chunk.ByteAt(i))
+					i += 1
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun MockConsume(buf: List[U8], count: I64) {
+	let rem = SliceBytes(buf, count, buf.Len())
+	buf.Clear()
+	PushBytes(buf, rem)
+}
+
+fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
+	for {
+		match DecodeFrame(buf, 0) {
+			.Ok(.Some(pair)) => {
+				MockConsume(buf, pair.1)
+				return .Some(pair.0)
+			}
+			.Ok(.None) => {
+				match stream.Recv(65536) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 { return .None }
+						var i: I64 = 0
+						for i < chunk.Len() {
+							buf.Push(chunk.ByteAt(i))
+							i += 1
+						}
+					}
+					.Err(_) => return .None
+				}
+			}
+			.Err(_) => return .None
+		}
+	}
+	.None
+}
+
+fun MockSendMethod(stream: net.TcpStream, ch: U16, m: AmqpMethod) {
+	if let .Ok(f) = EncodeMethodFrame(ch, m) {
+		_ = SendAllBytes(stream, EncodeFrame(f))
+	}
+}
+
+fun MockSendContent(stream: net.TcpStream, ch: U16, props: BasicProperties, body: List[U8], frameMax: U32) {
+	if let .Ok(hp) = EncodeContentHeader(CLASS_BASIC, body.Len() as U64, props) {
+		_ = SendAllBytes(stream, EncodeFrame(Frame{ frameType: .Header; channel: ch; payload: hp }))
+	}
+	let bfs = SplitBodyFrames(ch, body, frameMax)
+	var i: I64 = 0
+	for i < bfs.Len() {
+		_ = SendAllBytes(stream, EncodeFrame(bfs[i]))
+		i += 1
+	}
+}
+
+fun MockReadContent(stream: net.TcpStream, buf: List[U8]) -> ?struct(BasicProperties, List[U8]) {
+	let hf = match MockReadFrame(stream, buf) {
+		.Some(f) => f
+		.None => return .None
+	}
+	if hf.frameType != .Header { return .None }
+	let hdr = match DecodeContentHeader(hf.payload) {
+		.Ok(h) => h
+		.Err(_) => return .None
+	}
+	let body: List[U8] = []
+	let expected = hdr.bodySize as I64
+	for body.Len() < expected {
+		let bf = match MockReadFrame(stream, buf) {
+			.Some(f) => f
+			.None => return .None
+		}
+		if bf.frameType != .Body { return .None }
+		PushBytes(body, bf.payload)
+	}
+	.Some(.(hdr.properties, body))
+}
+
+fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPass: String, serverFrameMax: U32, nackRoutingKey: String) {
+	defer {
+		stream.Close()
+	}
+	let buf: List[U8] = []
+	if !MockReadExact(stream, buf, 8) { return }
+	if !ValidateProtocolHeader(buf) { return }
+	MockConsume(buf, 8)
+
+	// Send Connection.Start.
+	var sp = FieldTable.New()
+	sp.Set("product", .LongString("MockRabbitMQ"))
+	sp.Set("version", .LongString("0.9.1-mock"))
+	MockSendMethod(stream, 0 as U16, .ConnectionStart(ConnectionStartArgs{
+		versionMajor: 0 as U8
+		versionMinor: 9 as U8
+		serverProperties: sp
+		mechanisms: "PLAIN"
+		locales: "en_US"
+	}))
+
+	// Expect Connection.StartOk.
+	let f1 = match MockReadFrame(stream, buf) {
+		.Some(f) => f
+		.None => return
+	}
+	let m1 = match DecodeMethod(f1.payload) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	match m1 {
+		.ConnectionStartOk(a) => {
+			if a.mechanism != "PLAIN" || a.response != EncodePlainSaslResponse(expectedUser, expectedPass) {
+				MockSendMethod(stream, 0 as U16, .ConnectionClose(ConnectionCloseArgs{
+					replyCode: REPLY_ACCESS_REFUSED
+					replyText: "ACCESS_REFUSED - Login failed"
+					classId: CLASS_CONNECTION
+					methodId: METHOD_CONNECTION_START_OK
+				}))
+				_ = MockReadFrame(stream, buf)
+				return
+			}
+		}
+		_ => return
+	}
+
+	// Send Connection.Tune and expect TuneOk + Open.
+	MockSendMethod(stream, 0 as U16, .ConnectionTune(ConnectionTuneArgs{
+		channelMax: 16 as U16
+		frameMax: serverFrameMax
+		heartbeat: 30 as U16
+	}))
+
+	var negFrameMax = serverFrameMax
+	let f2 = match MockReadFrame(stream, buf) {
+		.Some(f) => f
+		.None => return
+	}
+	if let .Ok(.ConnectionTuneOk(t)) = DecodeMethod(f2.payload) {
+		if t.frameMax > 0 as U32 {
+			negFrameMax = t.frameMax
+		}
+	} else {
+		return
+	}
+
+	let f3 = match MockReadFrame(stream, buf) {
+
+		.Some(f) => f
+		.None => return
+	}
+
+	if let .Ok(.ConnectionOpen(_)) = DecodeMethod(f3.payload) {
+		MockSendMethod(stream, 0 as U16, .ConnectionOpenOk(ConnectionOpenOkArgs{ reserved1: "" }))
+	} else {
+		return
+	}
+
+	// Broker session state.
+	let queueMsgs: List[MockStoredMsg] = []
+	let inFlight: List[MockStoredMsg] = []
+	var confirmMode = false
+	var pubSeq: U64 = 0 as U64
+	var deliveryTag: U64 = 0 as U64
+	var activeConsumerTag = ""
+	var consumerCh: U16 = 0 as U16
+
+	for {
+		let frame = match MockReadFrame(stream, buf) {
+			.Some(f) => f
+			.None => return
+		}
+		if frame.frameType == .Heartbeat { continue }
+		if frame.frameType != .Method { continue }
+		let method = match DecodeMethod(frame.payload) {
+			.Ok(m) => m
+			.Err(_) => return
+		}
+		let ch = frame.channel
+		match method {
+			.ConnectionClose(_) => {
+				MockSendMethod(stream, 0 as U16, .ConnectionCloseOk)
+				return
+			}
+			.ChannelOpen(_) => {
+				// Inject a server Heartbeat before Channel.OpenOk to exercise client heartbeat handling!
+				_ = SendAllBytes(stream, EncodeHeartbeatFrame())
+				MockSendMethod(stream, ch, .ChannelOpenOk(ChannelOpenOkArgs{ reserved1: "" }))
+			}
+			.ChannelClose(_) => {
+				MockSendMethod(stream, ch, .ChannelCloseOk)
+			}
+			.ExchangeDeclare(_) => {
+				MockSendMethod(stream, ch, .ExchangeDeclareOk)
+			}
+			.ExchangeDelete(_) => {
+				MockSendMethod(stream, ch, .ExchangeDeleteOk)
+			}
+			.QueueDeclare(a) => {
+				let qname = if a.queue == "" { "amq.gen-mock-1" } else { a.queue }
+				MockSendMethod(stream, ch, .QueueDeclareOk(QueueDeclareOkArgs{
+					queue: qname
+					messageCount: queueMsgs.Len() as U32
+					consumerCount: if activeConsumerTag == "" { 0 as U32 } else { 1 as U32 }
+				}))
+			}
+			.QueueBind(_) => {
+				MockSendMethod(stream, ch, .QueueBindOk)
+			}
+			.QueueUnbind(_) => {
+				MockSendMethod(stream, ch, .QueueUnbindOk)
+			}
+			.QueuePurge(_) => {
+				let cnt = queueMsgs.Len() as U32
+				queueMsgs.Clear()
+				MockSendMethod(stream, ch, .QueuePurgeOk(QueuePurgeOkArgs{ messageCount: cnt }))
+			}
+			.QueueDelete(_) => {
+				let cnt = queueMsgs.Len() as U32
+				queueMsgs.Clear()
+				MockSendMethod(stream, ch, .QueueDeleteOk(QueueDeleteOkArgs{ messageCount: cnt }))
+			}
+			.BasicQos(_) => {
+				MockSendMethod(stream, ch, .BasicQosOk)
+			}
+			.ConfirmSelect(_) => {
+				confirmMode = true
+				MockSendMethod(stream, ch, .ConfirmSelectOk)
+			}
+			.BasicPublish(a) => {
+				let content = match MockReadContent(stream, buf) {
+					.Some(c) => c
+					.None => return
+				}
+				if confirmMode {
+					pubSeq = pubSeq + 1 as U64
+					if nackRoutingKey != "" && a.routingKey == nackRoutingKey {
+						MockSendMethod(stream, ch, .BasicNack(BasicNackArgs{ deliveryTag: pubSeq; multiple: false; requeue: false }))
+						continue
+					}
+					MockSendMethod(stream, ch, .BasicAck(BasicAckArgs{ deliveryTag: pubSeq; multiple: false }))
+				}
+				let msg = MockStoredMsg{
+					exchange: a.exchange
+					routingKey: a.routingKey
+					props: content.0
+					body: content.1
+					redelivered: false
+				}
+				if activeConsumerTag != "" {
+					deliveryTag = deliveryTag + 1 as U64
+					inFlight.Push(msg)
+					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+						consumerTag: activeConsumerTag
+						deliveryTag: deliveryTag
+						redelivered: msg.redelivered
+						exchange: msg.exchange
+						routingKey: msg.routingKey
+					}))
+					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+				} else {
+					queueMsgs.Push(msg)
+				}
+			}
+			.BasicGet(_) => {
+				if queueMsgs.Len() == 0 {
+					MockSendMethod(stream, ch, .BasicGetEmpty(BasicGetEmptyArgs{ clusterId: "" }))
+				} else {
+					let msg = queueMsgs[0]
+					let rest: List[MockStoredMsg] = []
+					var qi: I64 = 1
+					for qi < queueMsgs.Len() {
+						rest.Push(queueMsgs[qi])
+						qi += 1
+					}
+					queueMsgs.Clear()
+					var qj: I64 = 0
+					for qj < rest.Len() {
+						queueMsgs.Push(rest[qj])
+						qj += 1
+					}
+					deliveryTag = deliveryTag + 1 as U64
+					inFlight.Push(msg)
+					MockSendMethod(stream, ch, .BasicGetOk(BasicGetOkArgs{
+						deliveryTag: deliveryTag
+						redelivered: msg.redelivered
+						exchange: msg.exchange
+						routingKey: msg.routingKey
+						messageCount: queueMsgs.Len() as U32
+					}))
+					MockSendContent(stream, ch, msg.props, msg.body, negFrameMax)
+				}
+			}
+			.BasicConsume(a) => {
+				activeConsumerTag = if a.consumerTag == "" { "ctag-mock-1" } else { a.consumerTag }
+				consumerCh = ch
+				MockSendMethod(stream, ch, .BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: activeConsumerTag }))
+				// Immediately deliver any queued messages.
+				var qi: I64 = 0
+				for qi < queueMsgs.Len() {
+					let msg = queueMsgs[qi]
+					deliveryTag = deliveryTag + 1 as U64
+					inFlight.Push(msg)
+					MockSendMethod(stream, ch, .BasicDeliver(BasicDeliverArgs{
+						consumerTag: activeConsumerTag
+						deliveryTag: deliveryTag
+						redelivered: msg.redelivered
+						exchange: msg.exchange
+						routingKey: msg.routingKey
+					}))
+					MockSendContent(stream, ch, msg.props, msg.body, negFrameMax)
+					qi += 1
+				}
+				queueMsgs.Clear()
+			}
+			.BasicCancel(a) => {
+				activeConsumerTag = ""
+				MockSendMethod(stream, ch, .BasicCancelOk(BasicCancelOkArgs{ consumerTag: a.consumerTag }))
+			}
+			.BasicAck(_) => {
+				if inFlight.Len() > 0 {
+					inFlight.Clear()
+				}
+			}
+			.BasicNack(a) => {
+				if a.requeue && inFlight.Len() > 0 && activeConsumerTag != "" {
+					var msg = inFlight[0]
+					msg.redelivered = true
+					deliveryTag = deliveryTag + 1 as U64
+					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+						consumerTag: activeConsumerTag
+						deliveryTag: deliveryTag
+						redelivered: true
+						exchange: msg.exchange
+						routingKey: msg.routingKey
+					}))
+					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+				}
+			}
+			.BasicReject(a) => {
+				if a.requeue && inFlight.Len() > 0 && activeConsumerTag != "" {
+					var msg = inFlight[0]
+					msg.redelivered = true
+					deliveryTag = deliveryTag + 1 as U64
+					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+						consumerTag: activeConsumerTag
+						deliveryTag: deliveryTag
+						redelivered: true
+						exchange: msg.exchange
+						routingKey: msg.routingKey
+					}))
+					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+				}
+			}
+			_ => {}
+		}
+	}
+}
+
+@Test
+fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	// Accept 2 connections: 1 auth failure, 1 full workflow session.
+	let srvTask = spawn {
+		if let .Ok(s1) = listener.Accept() {
+			var st1 = s1
+			MockServeBroker(var st1, "guest", "secret", 4096 as U32, "trigger.nack")
+		}
+		if let .Ok(s2) = listener.Accept() {
+			var st2 = s2
+			MockServeBroker(var st2, "guest", "secret", 4096 as U32, "trigger.nack")
+		}
+		listener.Close()
+		0
+	}
+
+	// 1. Auth failure returns AmqpErrorKind.AuthFailed (403).
+	let badUrl = "amqp://guest:wrong@127.0.0.1:" + I64ToString(port) + "/%2F"
+	match AmqpConn.ConnectUrl(badUrl) {
+		.Ok(c) => {
+			_ = c.Close()
+			t.Fail("expected auth failure")
+		}
+		.Err(err) => {
+			t.Assert(err.kind == .AuthFailed, "expected AuthFailed error kind")
+			t.Assert(err.replyCode == REPLY_ACCESS_REFUSED, "expected reply code 403")
+		}
+	}
+
+	// 2. Successful connection + negotiated frameMax (4096) + serverProperties.
+	let goodUrl = "amqp://guest:secret@127.0.0.1:" + I64ToString(port) + "/%2F"
+	let conn = match AmqpConn.ConnectUrl(goodUrl) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectUrl failed: " + e.ToString())
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Assert(conn.FrameMax() == 4096 as U32, "expected negotiated frameMax=4096")
+	t.Assert(conn.ChannelMax() == 16 as U16, "expected negotiated channelMax=16")
+	t.Assert(conn.Heartbeat() == 30 as U16, "expected negotiated heartbeat=30")
+	match conn.ServerProperties().GetString("product") {
+		.Some(p) => t.Equal(p, "MockRabbitMQ")
+		.None => t.Fail("missing server product property")
+	}
+
+	if let .Err(e) = conn.SendHeartbeat() {
+		t.Fail("SendHeartbeat failed: " + e.ToString())
+	}
+
+	let ch = match conn.OpenChannel() {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("OpenChannel failed: " + e.ToString())
+			_ = conn.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+
+	t.Assert(ch.ChannelId() == 1 as U16, "first channel id must be 1")
+
+	// Exchange/Queue topology + Qos + ConfirmSelect.
+	if let .Err(e) = ch.ExchangeDeclare("demo.ex", "direct", false, true, false, false, FieldTable.New()) {
+		t.Fail("ExchangeDeclare failed: " + e.ToString())
+	}
+	match ch.QueueDeclare("demo.q", false, false, true, false, FieldTable.New()) {
+		.Ok(qi) => t.Equal(qi.name, "demo.q")
+		.Err(e) => t.Fail("QueueDeclare failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.QueueBind("demo.q", "demo.ex", "k1", FieldTable.New()) {
+		t.Fail("QueueBind failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.Qos(10 as U16, 0 as U32, false) {
+		t.Fail("Qos failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.ConfirmSelect() {
+		t.Fail("ConfirmSelect failed: " + e.ToString())
+	}
+	t.Assert(ch.IsConfirmMode(), "confirmMode should be true")
+
+	// Publish a 12,000-byte payload (> 4096 frameMax -> 3 body frames) with custom headers & properties.
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 12000 {
+		payload.Push((i * 17 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	var hdrs = FieldTable.New()
+	hdrs.Set("x-env", .LongString("loopback"))
+	hdrs.Set("x-seq", .I32(101 as I32))
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithMessageId("m-1").WithHeaders(hdrs)
+
+	if let .Err(e) = ch.Publish("demo.ex", "k1", false, false, props, payload) {
+		t.Fail("Publish failed: " + e.ToString())
+	}
+
+	// Verify broker NACK in publisher confirm mode returns PublishNack error.
+	match ch.Publish("demo.ex", "trigger.nack", false, false, BasicProperties.Empty(), StringToBytes("boom")) {
+		.Ok(_) => t.Fail("expected PublishNack error")
+		.Err(err) => t.Assert(err.kind == .PublishNack, "expected PublishNack error kind")
+	}
+
+	// BasicGet retrieves the exact 12,000-byte multi-frame message + headers.
+	match ch.BasicGet("demo.q", false) {
+		.Ok(.Some(deliv)) => {
+			t.Assert(BytesEqual(deliv.body, payload), "BasicGet multi-frame payload mismatch")
+			match deliv.properties.messageId {
+				.Some(mid) => t.Equal(mid, "m-1")
+				.None => t.Fail("missing messageId")
+			}
+			match deliv.properties.headers {
+				.Some(h) => {
+					match h.GetString("x-env") {
+						.Some(v) => t.Equal(v, "loopback")
+						.None => t.Fail("missing x-env")
+					}
+				}
+				.None => t.Fail("missing headers")
+			}
+			if let .Err(e) = ch.Ack(deliv.deliveryTag, false) {
+				t.Fail("Ack failed: " + e.ToString())
+			}
+		}
+		.Ok(.None) => t.Fail("expected message from BasicGet")
+		.Err(e) => t.Fail("BasicGet failed: " + e.ToString())
+	}
+
+	// Empty queue returns .None.
+	match ch.BasicGet("demo.q", true) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected BasicGetEmpty (.None)")
+	}
+
+	// BasicConsume + Publish + NextDelivery + Nack(requeue) + redelivered + Ack + Cancel.
+	let ctag = match ch.BasicConsume("demo.q", "", false, false, false, FieldTable.New()) {
+		.Ok(tag) => tag
+		.Err(e) => {
+			t.Fail("BasicConsume failed: " + e.ToString())
+			""
+		}
+	}
+	t.Assert(ctag != "", "expected non-empty consumer tag")
+
+	if let .Err(e) = ch.Publish("demo.ex", "k1", false, false, BasicProperties.Empty().WithType("ping"), StringToBytes("hello-consumer")) {
+		t.Fail("Publish for consumer failed: " + e.ToString())
+	}
+
+	let d1 = match ch.NextDelivery() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("NextDelivery 1 failed: " + e.ToString())
+			_ = conn.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+
+	t.Equal(d1.BodyString(), "hello-consumer")
+	t.Assert(!d1.redelivered, "first delivery should not be redelivered")
+
+	// Nack with requeue=true -> broker redelivers with redelivered=true.
+	if let .Err(e) = ch.Nack(d1.deliveryTag, false, true) {
+		t.Fail("Nack failed: " + e.ToString())
+	}
+	let d2 = match ch.NextDelivery() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("NextDelivery 2 failed: " + e.ToString())
+			_ = conn.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Equal(d2.BodyString(), "hello-consumer")
+	t.Assert(d2.redelivered, "requeued delivery must have redelivered=true")
+	if let .Err(e) = ch.Ack(d2.deliveryTag, false) {
+		t.Fail("Ack d2 failed: " + e.ToString())
+	}
+
+	match ch.BasicCancel(ctag) {
+		.Ok(cancelled) => t.Equal(cancelled, ctag)
+		.Err(e) => t.Fail("BasicCancel failed: " + e.ToString())
+	}
+
+	// Cleanup calls.
+	match ch.QueuePurge("demo.q") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("QueuePurge failed: " + e.ToString())
+	}
+	match ch.QueueDelete("demo.q", false, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("QueueDelete failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.ExchangeDelete("demo.ex", false) {
+		t.Fail("ExchangeDelete failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.Close() {
+		t.Fail("Channel.Close failed: " + e.ToString())
+	}
+	t.Assert(ch.IsClosed(), "channel should be marked closed")
+	if let .Err(e) = conn.Close() {
+		t.Fail("Connection.Close failed: " + e.ToString())
+	}
+	t.Assert(conn.IsClosed(), "connection should be marked closed")
+
+	_ = srvTask.Join()
+}
+
+// --- Optional Live RabbitMQ Docker Integration Test (guarded by LIN_AMQP_TEST_URL) ---
+
+@Test
+fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
+	let url = os.Env("LIN_AMQP_TEST_URL")
+	if url == "" {
+		t.Skip("set LIN_AMQP_TEST_URL (e.g. amqp://guest:guest@127.0.0.1:5672/%2F) to run live RabbitMQ integration tests")
+		return
+	}
+
+	let conn = match AmqpConn.ConnectUrl(url) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectUrl failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		_ = conn.Close()
+	}
+
+	match conn.ServerProperties().GetString("product") {
+		.Some(p) => t.Assert(p != "", "expected non-empty broker product")
+		.None => t.Fail("expected product in server-properties")
+	}
+
+	if let .Err(e) = conn.SendHeartbeat() {
+		t.Fail("SendHeartbeat failed: " + e.ToString())
+		return
+	}
+
+	let ch = match conn.OpenChannel() {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("OpenChannel failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer {
+		_ = ch.Close()
+	}
+
+	let directEx = "lin.amqp.test.direct"
+	let topicEx = "lin.amqp.test.topic"
+	let queueName = "lin.amqp.test.queue"
+
+	// 1. Declare direct & topic exchanges, declare exclusive queue (compatible with RabbitMQ 3.x & 4.x), bind both.
+	if let .Err(e) = ch.ExchangeDeclare(directEx, "direct", false, false, false, false, FieldTable.New()) {
+		t.Fail("ExchangeDeclare direct failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = ch.ExchangeDeclare(topicEx, "topic", false, false, false, false, FieldTable.New()) {
+		t.Fail("ExchangeDeclare topic failed: " + e.ToString())
+		return
+	}
+	match ch.QueueDeclare(queueName, false, true, false, false, FieldTable.New()) {
+		.Ok(qi) => t.Equal(qi.name, queueName)
+		.Err(e) => {
+			t.Fail("QueueDeclare failed: " + e.ToString())
+			return
+		}
+	}
+	if let .Err(e) = ch.QueueBind(queueName, directEx, "large.key", FieldTable.New()) {
+		t.Fail("QueueBind direct failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = ch.QueueBind(queueName, topicEx, "events.#", FieldTable.New()) {
+		t.Fail("QueueBind topic failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = ch.Qos(1 as U16, 0 as U32, false) {
+		t.Fail("Qos failed: " + e.ToString())
+		return
+	}
+
+	// 2. Enable RabbitMQ publisher confirms.
+	if let .Err(e) = ch.ConfirmSelect() {
+		t.Fail("ConfirmSelect failed: " + e.ToString())
+		return
+	}
+
+	// 3. Publish >128KB (200,000 bytes) multi-frame binary payload with custom BasicProperties & nested headers.
+	let largeSize: I64 = 200000
+	let largeBody: List[U8] = []
+	var bi: I64 = 0
+	for bi < largeSize {
+		largeBody.Push((bi * 29 + 11 & 0xFF) as U8)
+		bi += 1
+	}
+	var nested = FieldTable.New()
+	nested.Set("lang", .LongString("lin"))
+	nested.Set("pure", .Bool(true))
+	var headers = FieldTable.New()
+	headers.Set("x-app", .LongString("lin-amqp-live"))
+	headers.Set("x-count", .I32(42 as I32))
+	headers.Set("x-meta", .FieldTable(nested))
+
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithContentEncoding("identity").WithHeaders(headers).WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(5 as U8).WithCorrelationId("corr-live-1").WithMessageId("msg-live-200k").WithType("blob.upload").WithAppId("lin-amqp-test")
+
+	if let .Err(e) = ch.Publish(directEx, "large.key", true, false, props, largeBody) {
+		t.Fail("Publish large payload failed: " + e.ToString())
+		return
+	}
+
+	// 4. BasicGet + verify 200KB payload + BasicProperties + nested headers + Ack.
+	match ch.BasicGet(queueName, false) {
+		.Ok(.Some(d)) => {
+			t.Equal(d.body.Len(), largeSize)
+			t.Assert(BytesEqual(d.body, largeBody), "200KB multi-frame payload round-trip mismatch")
+			t.Equal(d.exchange, directEx)
+			t.Equal(d.routingKey, "large.key")
+			match d.properties.contentType {
+				.Some(v) => t.Equal(v, "application/octet-stream")
+				.None => t.Fail("missing contentType")
+			}
+			match d.properties.correlationId {
+				.Some(v) => t.Equal(v, "corr-live-1")
+				.None => t.Fail("missing correlationId")
+			}
+			match d.properties.messageId {
+				.Some(v) => t.Equal(v, "msg-live-200k")
+				.None => t.Fail("missing messageId")
+			}
+			match d.properties.msgType {
+				.Some(v) => t.Equal(v, "blob.upload")
+				.None => t.Fail("missing type")
+			}
+			match d.properties.appId {
+				.Some(v) => t.Equal(v, "lin-amqp-test")
+				.None => t.Fail("missing appId")
+			}
+			match d.properties.deliveryMode {
+				.Some(v) => t.Assert(v == 2 as U8, "deliveryMode")
+				.None => t.Fail("missing deliveryMode")
+			}
+			match d.properties.priority {
+				.Some(v) => t.Assert(v == 5 as U8, "priority")
+				.None => t.Fail("missing priority")
+			}
+			match d.properties.headers {
+				.Some(h) => {
+					match h.GetString("x-app") {
+						.Some(v) => t.Equal(v, "lin-amqp-live")
+						.None => t.Fail("missing x-app")
+					}
+					match h.GetI64("x-count") {
+						.Some(v) => t.Equal(v, 42)
+						.None => t.Fail("missing x-count")
+					}
+					match h.GetTable("x-meta") {
+						.Some(m) => {
+							match m.GetString("lang") {
+								.Some(v) => t.Equal(v, "lin")
+								.None => t.Fail("missing nested lang")
+							}
+							match m.GetBool("pure") {
+								.Some(v) => t.Assert(v, "nested pure must be true")
+								.None => t.Fail("missing nested pure")
+							}
+						}
+						.None => t.Fail("missing nested x-meta")
+					}
+				}
+				.None => t.Fail("missing headers")
+			}
+			if let .Err(e) = ch.Ack(d.deliveryTag, false) {
+				t.Fail("Ack failed: " + e.ToString())
+			}
+		}
+		.Ok(.None) => t.Fail("expected 200KB message from BasicGet")
+		.Err(e) => t.Fail("BasicGet failed: " + e.ToString())
+	}
+
+	// Verify queue is now empty.
+	match ch.BasicGet(queueName, true) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected empty queue after Ack")
+	}
+
+	// 5. BasicConsume + NextDelivery + Nack(requeue=true) + redelivered + Ack + Cancel.
+	if let .Err(e) = ch.Publish(topicEx, "events.order.paid", true, false, BasicProperties.Empty().WithContentType("text/plain"), StringToBytes("order-paid-42")) {
+		t.Fail("Publish topic message failed: " + e.ToString())
+		return
+	}
+
+	let ctag = match ch.BasicConsume(queueName, "", false, false, false, FieldTable.New()) {
+
+		.Ok(tag) => tag
+		.Err(e) => {
+			t.Fail("BasicConsume failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(ctag != "", "expected broker-assigned consumer tag")
+
+	let d1 = match ch.NextDelivery() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("NextDelivery 1 failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(d1.BodyString(), "order-paid-42")
+	t.Equal(d1.routingKey, "events.order.paid")
+	t.Assert(!d1.redelivered, "first delivery should not be redelivered")
+
+	// Nack with requeue=true -> RabbitMQ redelivers with redelivered=true.
+	if let .Err(e) = ch.Nack(d1.deliveryTag, false, true) {
+		t.Fail("Nack requeue failed: " + e.ToString())
+		return
+	}
+	let d2 = match ch.NextDelivery() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("NextDelivery 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(d2.BodyString(), "order-paid-42")
+	t.Assert(d2.redelivered, "requeued delivery must have redelivered=true")
+	if let .Err(e) = ch.Ack(d2.deliveryTag, false) {
+		t.Fail("Ack d2 failed: " + e.ToString())
+		return
+	}
+
+	match ch.BasicCancel(ctag) {
+		.Ok(cancelled) => t.Equal(cancelled, ctag)
+		.Err(e) => t.Fail("BasicCancel failed: " + e.ToString())
+	}
+
+	// 6. Verify mandatory Basic.Return on unroutable routing key (RabbitMQ sends Return before Confirm Ack).
+	if let .Err(e) = ch.Publish(directEx, "no.such.route", true, false, BasicProperties.Empty().WithMessageId("unroutable-1"), StringToBytes("lost-letter")) {
+		t.Fail("Publish mandatory unroutable failed: " + e.ToString())
+	}
+	let returned = ch.TakeReturnedMessages()
+	t.Equal(returned.Len(), 1)
+	if returned.Len() == 1 {
+		t.Assert(returned[0].replyCode == REPLY_NO_ROUTE, "expected REPLY_NO_ROUTE (312)")
+		t.Equal(returned[0].routingKey, "no.such.route")
+		t.Equal(returned[0].BodyString(), "lost-letter")
+	}
+
+	// 7. Verify second multiplexed channel on the same AmqpConn + Reject(requeue=false) + QueuePurge + cleanup.
+	let ch2 = match conn.OpenChannel() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("OpenChannel 2 failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = ch2.Close()
+	}
+	t.Assert(ch2.ChannelId() == 2 as U16, "second channel id must be 2")
+
+	if let .Err(e) = ch.Publish(directEx, "large.key", false, false, BasicProperties.Empty(), StringToBytes("reject-me")) {
+		t.Fail("Publish reject-me failed: " + e.ToString())
+	}
+	match ch2.BasicGet(queueName, false) {
+		.Ok(.Some(dr)) => {
+			t.Equal(dr.BodyString(), "reject-me")
+			if let .Err(e) = ch2.Reject(dr.deliveryTag, false) {
+				t.Fail("Reject failed: " + e.ToString())
+			}
+		}
+		_ => t.Fail("expected reject-me message on ch2")
+	}
+
+	if let .Err(e) = ch.Publish(directEx, "large.key", false, false, BasicProperties.Empty(), StringToBytes("purge-1")) {
+		t.Fail("Publish purge-1 failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.Publish(directEx, "large.key", false, false, BasicProperties.Empty(), StringToBytes("purge-2")) {
+		t.Fail("Publish purge-2 failed: " + e.ToString())
+	}
+	match ch.QueuePurge(queueName) {
+		.Ok(purged) => t.Assert(purged == 2 as U32, "expected 2 purged messages")
+		.Err(e) => t.Fail("QueuePurge failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.QueueUnbind(queueName, topicEx, "events.#", FieldTable.New()) {
+		t.Fail("QueueUnbind failed: " + e.ToString())
+	}
+	match ch.QueueDelete(queueName, false, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("QueueDelete failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.ExchangeDelete(directEx, false) {
+		t.Fail("ExchangeDelete direct failed: " + e.ToString())
+	}
+	if let .Err(e) = ch.ExchangeDelete(topicEx, false) {
+		t.Fail("ExchangeDelete topic failed: " + e.ToString())
+	}
+}

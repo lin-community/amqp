@@ -1,0 +1,1198 @@
+//! High-level pure-Lin AMQP 0-9-1 (RabbitMQ) client (`AmqpConn` and `AmqpChannel`)
+//! built on `std.net.TcpStream`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+pub struct QueueInfo {
+	pub name: String
+	pub messageCount: U32
+	pub consumerCount: U32
+}
+
+pub struct Delivery {
+	pub consumerTag: String
+	pub deliveryTag: U64
+	pub redelivered: Bool
+	pub exchange: String
+	pub routingKey: String
+	pub properties: BasicProperties
+	pub body: List[U8]
+	pub messageCount: U32
+}
+
+def Delivery {
+	// --- High-Level Domain Types ---
+
+	/// Metadata returned by `AmqpChannel.QueueDeclare`.
+
+	/// A message delivered by the broker via `Basic.Deliver` (`NextDelivery`) or `Basic.GetOk` (`BasicGet`).
+
+	/// Decodes `self.body` into a `String` preserving all raw bytes.
+	pub fun BodyString(self) -> String {
+		BytesToString(self.body)
+	}
+}
+
+pub struct ReturnedMessage {
+	pub replyCode: U16
+	pub replyText: String
+	pub exchange: String
+	pub routingKey: String
+	pub properties: BasicProperties
+	pub body: List[U8]
+}
+
+def ReturnedMessage {
+	/// An unroutable message returned by the broker via `Basic.Return` (when `mandatory = true`).
+
+	/// Decodes `self.body` into a `String` preserving all raw bytes.
+	pub fun BodyString(self) -> String {
+		BytesToString(self.body)
+	}
+}
+
+pub struct PublisherConfirm {
+	pub deliveryTag: U64
+	pub ack: Bool
+	pub multiple: Bool
+}
+
+struct ChannelFrameQueue {
+	channelId: U16
+	frames: List[Frame]
+}
+
+struct AmqpConnState {
+	stream: net.TcpStream
+	readBuf: List[U8]
+	readPos: I64
+	config: AmqpConfig
+	channelMax: U16
+	frameMax: U32
+	heartbeat: U16
+	nextChannelId: U16
+	serverProperties: FieldTable
+	closed: Bool
+	closeError: ?AmqpError
+	pendingQueues: List[ChannelFrameQueue]
+}
+
+struct AmqpChannelState {
+	channelId: U16
+	closed: Bool
+	confirmMode: Bool
+	nextPublishSeqNo: U64
+	deliveries: List[Delivery]
+	returns: List[ReturnedMessage]
+	confirms: List[PublisherConfirm]
+}
+
+/// A RabbitMQ publisher confirmation (`Basic.Ack` or `Basic.Nack` from broker).
+
+// --- Internal Shared Connection & Channel State ---
+
+// --- Low-Level Wire Transport Helpers ---
+
+fun SendAllBytes(stream: net.TcpStream, bytes: List[U8]) -> Unit ! AmqpError {
+	let data = BytesToString(bytes)
+	var offset: I64 = 0
+	for offset < data.Len() {
+		let sent = match stream.Send(data.Slice(offset, data.Len())) {
+			.Ok(n) => n
+			.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e))
+		}
+		if sent <= 0 {
+			return .Err(AmqpError.Client("amqp: socket closed during write"))
+		}
+		offset += sent
+	}
+	.Ok(.())
+}
+
+fun SendFrameRaw(conn: ^AmqpConnState, frame: Frame) -> Unit ! AmqpError {
+	if (*conn).closed {
+		return .Err(AmqpError.Client("amqp: connection is closed"))
+	}
+	SendAllBytes((*conn).stream, EncodeFrame(frame))
+}
+
+fun SendMethodRaw(conn: ^AmqpConnState, channelId: U16, method: AmqpMethod) -> Unit ! AmqpError {
+	let frame = try EncodeMethodFrame(channelId, method)
+	SendFrameRaw(conn, frame)
+}
+
+fun CompactReadBuf(conn: ^AmqpConnState) {
+	let pos = (*conn).readPos
+	let total = (*conn).readBuf.Len()
+	if pos <= 0 { return }
+	if pos >= total {
+		(*conn).readBuf.Clear()
+		(*conn).readPos = 0
+		return
+	}
+	if pos >= 65536 {
+		let rem = SliceBytes((*conn).readBuf, pos, total)
+		(*conn).readBuf.Clear()
+		PushBytes((*conn).readBuf, rem)
+		(*conn).readPos = 0
+	}
+}
+
+fun ReadOneFrameFromWire(conn: ^AmqpConnState) -> Frame ! AmqpError {
+	for {
+		let decoded = try DecodeFrame((*conn).readBuf, (*conn).readPos)
+		if let .Some(pair) = decoded {
+			(*conn).readPos = pair.1
+			CompactReadBuf(conn)
+			return .Ok(pair.0)
+		}
+		let chunk = match (*conn).stream.Recv(65536) {
+			.Ok(s) => s
+			.Err(e) => return .Err(AmqpError.Client("amqp: tcp recv failed: " + e))
+		}
+		if chunk.Len() == 0 {
+			(*conn).closed = true
+			return .Err(AmqpError.Client("amqp: connection closed by peer"))
+		}
+		var i: I64 = 0
+		for i < chunk.Len() {
+			(*conn).readBuf.Push(chunk.ByteAt(i))
+			i += 1
+		}
+	}
+	.Err(AmqpError.Client("amqp: connection closed"))
+}
+
+fun EnqueuePendingFrame(conn: ^AmqpConnState, frame: Frame) {
+	let qs = (*conn).pendingQueues
+	var i: I64 = 0
+	for i < qs.Len() {
+		if qs[i].channelId == frame.channel {
+			qs[i].frames.Push(frame)
+			return
+		}
+		i += 1
+	}
+	let fs: List[Frame] = [frame]
+	qs.Push(ChannelFrameQueue{ channelId: frame.channel; frames: fs })
+}
+
+fun PopPendingFrame(conn: ^AmqpConnState, channelId: U16) -> ?Frame {
+	let qs = (*conn).pendingQueues
+	var i: I64 = 0
+	for i < qs.Len() {
+		if qs[i].channelId == channelId && qs[i].frames.Len() > 0 {
+			let first = qs[i].frames[0]
+			let rest: List[Frame] = []
+			var j: I64 = 1
+			for j < qs[i].frames.Len() {
+				rest.Push(qs[i].frames[j])
+				j += 1
+			}
+			qs[i].frames.Clear()
+			var k: I64 = 0
+			for k < rest.Len() {
+				qs[i].frames.Push(rest[k])
+				k += 1
+			}
+			return .Some(first)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun ForceCloseConn(conn: ^AmqpConnState) {
+	if !(*conn).closed {
+		(*conn).closed = true
+		(*conn).stream.Close()
+	}
+}
+
+fun ReadNextFrameForChannel(conn: ^AmqpConnState, targetChannel: U16) -> Frame ! AmqpError {
+	if let .Some(queued) = PopPendingFrame(conn, targetChannel) {
+		return .Ok(queued)
+	}
+	for {
+		let frame = try ReadOneFrameFromWire(conn)
+		if frame.channel == 0 as U16 {
+			if frame.frameType == .Heartbeat {
+				// Reply immediately to broker heartbeats to keep the connection alive.
+				if !(*conn).closed {
+					_ = SendAllBytes((*conn).stream, EncodeHeartbeatFrame())
+				}
+				continue
+			}
+			if targetChannel == 0 as U16 { return .Ok(frame) }
+			if frame.frameType == .Method {
+				let m = try DecodeMethod(frame.payload)
+				match m {
+					.ConnectionClose(c) => {
+						if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+							_ = SendAllBytes((*conn).stream, EncodeFrame(okFrame))
+						}
+						let err = AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId)
+						(*conn).closeError = .Some(err)
+						ForceCloseConn(conn)
+						return .Err(err)
+					}
+					.ConnectionBlocked(_) => continue
+					.ConnectionUnblocked => continue
+					_ => continue
+				}
+			}
+			continue
+		}
+		if frame.channel == targetChannel { return .Ok(frame) }
+		EnqueuePendingFrame(conn, frame)
+	}
+	.Err(AmqpError.Client("amqp: connection closed"))
+}
+
+fun ReadContentForChannel(conn: ^AmqpConnState, channelId: U16) -> struct(BasicProperties, List[U8]) ! AmqpError {
+	let hdrFrame = try ReadNextFrameForChannel(conn, channelId)
+	if hdrFrame.frameType != .Header {
+		return .Err(AmqpError.Protocol("amqp: expected Content Header frame on channel " + I64ToString(channelId as I64)))
+	}
+	let hdr = try DecodeContentHeader(hdrFrame.payload)
+	let body: List[U8] = []
+	let expected = hdr.bodySize as I64
+	for body.Len() < expected {
+		let bf = try ReadNextFrameForChannel(conn, channelId)
+		if bf.frameType != .Body {
+			return .Err(AmqpError.Protocol("amqp: expected Content Body frame on channel " + I64ToString(channelId as I64)))
+		}
+		PushBytes(body, bf.payload)
+	}
+	if body.Len() != expected {
+		return .Err(AmqpError.Protocol("amqp: received body size (" + I64ToString(body.Len()) + ") exceeds header body-size (" + I64ToString(expected) + ")"))
+	}
+	.Ok(.(hdr.properties, body))
+}
+
+fun NegotiateU16(server: U16, client: U16) -> U16 {
+	if server == 0 as U16 { return client }
+	if client == 0 as U16 { return server }
+	if server < client {
+		server
+	} else {
+		client
+	}
+}
+
+fun NegotiateU32(server: U32, client: U32) -> U32 {
+	if server == 0 as U32 { return client }
+	if client == 0 as U32 { return server }
+	if server < client {
+		server
+	} else {
+		client
+	}
+}
+
+fun BuildClientProperties(config: AmqpConfig) -> FieldTable {
+	var caps = FieldTable.New()
+	caps.Set("publisher_confirms", .Bool(true))
+	caps.Set("basic.nack", .Bool(true))
+	caps.Set("consumer_cancel_notify", .Bool(true))
+	caps.Set("authentication_failure_close", .Bool(true))
+	caps.Set("connection.blocked", .Bool(true))
+
+	var props = FieldTable.New()
+	props.Set("product", .LongString(config.product))
+	props.Set("version", .LongString("0.1.0"))
+	props.Set("platform", .LongString("Lin"))
+	props.Set("capabilities", .FieldTable(caps))
+	props
+}
+
+pub struct AmqpConn {
+	state: ^AmqpConnState
+}
+
+def AmqpConn {
+	// --- High-Level Connection (`AmqpConn`) ---
+
+	/// A live AMQP 0-9-1 client connection over `std.net.TcpStream`.
+
+	/// Connects to an AMQP 0-9-1 broker using `config` and completes the full
+	/// `Start` / `StartOk` (SASL PLAIN) / `Tune` / `TuneOk` / `Open` / `OpenOk` handshake.
+	pub fun Connect(config: AmqpConfig) -> AmqpConn ! AmqpError {
+		let ip = match net.ResolveHost(config.host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "': " + e))
+		}
+		var stream = match net.TcpStream.Connect(ip, config.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+		}
+		if config.readTimeoutMs > 0 {
+			stream.SetReadTimeoutMs(config.readTimeoutMs)
+		}
+		if config.connectTimeoutMs > 0 {
+			stream.SetWriteTimeoutMs(config.connectTimeoutMs)
+		}
+		AmqpConn.FromStream(stream, config)
+	}
+
+	/// Parses an AMQP URI (`amqp://user:pass@host:5672/vhost`) and connects to the broker.
+
+	pub fun ConnectUrl(url: String) -> AmqpConn ! AmqpError {
+		let cfg = try ParseAmqpUrl(url)
+		AmqpConn.Connect(cfg)
+	}
+
+	/// Runs the AMQP 0-9-1 connection handshake over an already-connected `TcpStream`.
+
+	pub fun FromStream(stream: net.TcpStream, config: AmqpConfig) -> AmqpConn ! AmqpError {
+		let emptyBuf: List[U8] = []
+		let emptyQueues: List[ChannelFrameQueue] = []
+		let st = box AmqpConnState{
+			stream: stream
+			readBuf: emptyBuf
+			readPos: 0
+			config: config
+			channelMax: config.channelMax
+			frameMax: config.frameMax
+			heartbeat: config.heartbeat
+			nextChannelId: 1 as U16
+			serverProperties: FieldTable.New()
+			closed: false
+			closeError: .None
+			pendingQueues: emptyQueues
+		}
+
+		// 1. Send protocol header AMQP\x00\x00\x09\x01.
+		if let .Err(e) = SendAllBytes((*st).stream, EncodeProtocolHeader()) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 2. Receive Connection.Start on channel 0.
+		let startFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if startFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.Start method frame"))
+		}
+		let startMethod = match DecodeMethod(startFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match startMethod {
+			.ConnectionStart(s) => {
+				(*st).serverProperties = s.serverProperties
+			}
+			.ConnectionClose(c) => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.Start during handshake"))
+			}
+		}
+
+		// 3. Send Connection.StartOk with PLAIN SASL response.
+		let startOk = AmqpMethod.ConnectionStartOk(ConnectionStartOkArgs{
+			clientProperties: BuildClientProperties(config)
+			mechanism: "PLAIN"
+			response: EncodePlainSaslResponse(config.user, config.password)
+			locale: config.locale
+		})
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, startOk) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 4. Receive Connection.Tune (or Connection.Close on authentication failure).
+		let tuneFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if tuneFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.Tune method frame"))
+		}
+		let tuneMethod = match DecodeMethod(tuneFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match tuneMethod {
+			.ConnectionTune(t) => {
+				let cMax = NegotiateU16(t.channelMax, config.channelMax)
+				var fMax = NegotiateU32(t.frameMax, config.frameMax)
+				if fMax != 0 as U32 && fMax < MIN_FRAME_MAX {
+					fMax = MIN_FRAME_MAX
+				}
+				let hb = NegotiateU16(t.heartbeat, config.heartbeat)
+				(*st).channelMax = cMax
+				(*st).frameMax = fMax
+				(*st).heartbeat = hb
+			}
+			.ConnectionClose(c) => {
+				if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+					_ = SendAllBytes((*st).stream, EncodeFrame(okFrame))
+				}
+				ForceCloseConn(st)
+				if c.replyCode == REPLY_ACCESS_REFUSED {
+					return .Err(AmqpError.Auth(c.replyText))
+				}
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.Tune during handshake"))
+			}
+		}
+
+		// 5. Send Connection.TuneOk and Connection.Open.
+		let tuneOk = AmqpMethod.ConnectionTuneOk(ConnectionTuneOkArgs{
+			channelMax: (*st).channelMax
+			frameMax: (*st).frameMax
+			heartbeat: (*st).heartbeat
+		})
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, tuneOk) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+		let openReq = AmqpMethod.ConnectionOpen(ConnectionOpenArgs{ virtualHost: config.vhost })
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, openReq) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 6. Receive Connection.OpenOk.
+		let openOkFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if openOkFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.OpenOk method frame"))
+		}
+		let openOkMethod = match DecodeMethod(openOkFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match openOkMethod {
+			.ConnectionOpenOk(_) => {}
+			.ConnectionClose(c) => {
+				if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+					_ = SendAllBytes((*st).stream, EncodeFrame(okFrame))
+				}
+				ForceCloseConn(st)
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.OpenOk during handshake"))
+			}
+		}
+
+		.Ok(AmqpConn{ state: st })
+	}
+
+	/// Opens a new AMQP 0-9-1 channel on this connection (`Channel.Open` / `Channel.OpenOk`).
+
+	pub fun OpenChannel(self) -> AmqpChannel ! AmqpError {
+		let conn = self.state
+		if (*conn).closed {
+			return .Err(AmqpError.Client("amqp: cannot open channel on closed connection"))
+		}
+		let chId = (*conn).nextChannelId
+		if (*conn).channelMax != 0 as U16 && chId > (*conn).channelMax {
+			return .Err(AmqpError.Client("amqp: channel_max limit exceeded"))
+		}
+		(*conn).nextChannelId = (chId as U32 + 1 as U32) as U16
+
+		try SendMethodRaw(conn, chId, .ChannelOpen(ChannelOpenArgs{ reserved1: "" }))
+		let f = try ReadNextFrameForChannel(conn, chId)
+		if f.frameType != .Method {
+			return .Err(AmqpError.Protocol("amqp: expected Channel.OpenOk method frame"))
+		}
+		let m = try DecodeMethod(f.payload)
+		match m {
+			.ChannelOpenOk(_) => {}
+			.ChannelClose(c) => {
+				_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+				return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => return .Err(AmqpError.Protocol("amqp: unexpected response to Channel.Open"))
+		}
+
+		let emptyDeliv: List[Delivery] = []
+		let emptyRet: List[ReturnedMessage] = []
+		let emptyConf: List[PublisherConfirm] = []
+		let chState = box AmqpChannelState{
+			channelId: chId
+			closed: false
+			confirmMode: false
+			nextPublishSeqNo: 0 as U64
+			deliveries: emptyDeliv
+			returns: emptyRet
+			confirms: emptyConf
+		}
+		.Ok(AmqpChannel{ conn: conn; state: chState })
+	}
+
+	/// Sends an AMQP 0-9-1 Heartbeat frame on channel 0.
+
+	pub fun SendHeartbeat(self) -> Unit ! AmqpError {
+		let conn = self.state
+		if (*conn).closed {
+			return .Err(AmqpError.Client("amqp: connection is closed"))
+		}
+		SendAllBytes((*conn).stream, EncodeHeartbeatFrame())
+	}
+
+	/// Gracefully closes the AMQP connection (`Connection.Close` / `Connection.CloseOk`).
+
+	pub fun Close(self) -> Unit ! AmqpError {
+		self.CloseWithReply(REPLY_SUCCESS, "Normal shutdown")
+	}
+
+	/// Gracefully closes the AMQP connection with an explicit reply code and reason text.
+
+	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
+		let conn = self.state
+		if (*conn).closed { return .Ok(.()) }
+		let closeReq = AmqpMethod.ConnectionClose(ConnectionCloseArgs{
+			replyCode: replyCode
+			replyText: replyText
+			classId: 0 as U16
+			methodId: 0 as U16
+		})
+		if let .Err(e) = SendMethodRaw(conn, 0 as U16, closeReq) {
+			ForceCloseConn(conn)
+			return .Err(e)
+		}
+		// Drain frames until Connection.CloseOk (or peer EOF).
+		for {
+			let f = match ReadOneFrameFromWire(conn) {
+				.Ok(frame) => frame
+				.Err(_) => {
+					ForceCloseConn(conn)
+					return .Ok(.())
+				}
+			}
+			if f.channel == 0 as U16 && f.frameType == .Method {
+				if let .Ok(m) = DecodeMethod(f.payload) {
+					match m {
+						.ConnectionCloseOk => {
+							ForceCloseConn(conn)
+							return .Ok(.())
+						}
+						.ConnectionClose(_) => {
+							if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+								_ = SendAllBytes((*conn).stream, EncodeFrame(okFrame))
+							}
+							ForceCloseConn(conn)
+							return .Ok(.())
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Returns `true` if this connection has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).closed
+	}
+
+	/// Returns the negotiated maximum channel count (`channel-max`).
+
+	pub fun ChannelMax(self) -> U16 {
+		(*self.state).channelMax
+	}
+
+	/// Returns the negotiated maximum frame size in bytes (`frame-max`).
+
+	pub fun FrameMax(self) -> U32 {
+		(*self.state).frameMax
+	}
+
+	/// Returns the negotiated heartbeat interval in seconds.
+
+	pub fun Heartbeat(self) -> U16 {
+		(*self.state).heartbeat
+	}
+
+	/// Returns the `server-properties` table advertised in `Connection.Start`.
+
+	pub fun ServerProperties(self) -> FieldTable {
+		(*self.state).serverProperties
+	}
+}
+
+// --- High-Level Channel (`AmqpChannel`) ---
+
+fun HandleAsyncChannelMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState, method: AmqpMethod) -> Bool ! AmqpError {
+	let chId = (*ch).channelId
+	match method {
+		.BasicDeliver(d) => {
+			let content = try ReadContentForChannel(conn, chId)
+			(*ch).deliveries.Push(Delivery{
+				consumerTag: d.consumerTag
+				deliveryTag: d.deliveryTag
+				redelivered: d.redelivered
+				exchange: d.exchange
+				routingKey: d.routingKey
+				properties: content.0
+				body: content.1
+				messageCount: 0 as U32
+			})
+			return .Ok(true)
+		}
+		.BasicReturn(r) => {
+			let content = try ReadContentForChannel(conn, chId)
+			(*ch).returns.Push(ReturnedMessage{
+				replyCode: r.replyCode
+				replyText: r.replyText
+				exchange: r.exchange
+				routingKey: r.routingKey
+				properties: content.0
+				body: content.1
+			})
+			return .Ok(true)
+		}
+		.BasicAck(a) => {
+			(*ch).confirms.Push(PublisherConfirm{ deliveryTag: a.deliveryTag; ack: true; multiple: a.multiple })
+			return .Ok(true)
+		}
+		.BasicNack(n) => {
+			(*ch).confirms.Push(PublisherConfirm{ deliveryTag: n.deliveryTag; ack: false; multiple: n.multiple })
+			return .Ok(true)
+		}
+		.ChannelClose(c) => {
+			_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+			(*ch).closed = true
+			return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+		}
+		_ => .Ok(false)
+	}
+}
+
+fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! AmqpError {
+	let chId = (*ch).channelId
+	for {
+		let f = try ReadNextFrameForChannel(conn, chId)
+		if f.frameType != .Method {
+			return .Err(AmqpError.Protocol("amqp: expected Method frame on channel " + I64ToString(chId as I64)))
+		}
+		let m = try DecodeMethod(f.payload)
+		let handled = try HandleAsyncChannelMethod(conn, ch, m)
+		if handled { continue }
+		return .Ok(m)
+	}
+	.Err(AmqpError.Client("amqp: channel closed"))
+}
+
+fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConfirm {
+	let cs = (*ch).confirms
+	var i: I64 = 0
+	for i < cs.Len() {
+		let c = cs[i]
+		let matched = if c.multiple { c.deliveryTag >= targetSeqNo } else { c.deliveryTag == targetSeqNo }
+		if matched {
+			// Remove single-tag confirms (or multiple-tag confirms whose tag == targetSeqNo).
+			if !c.multiple || c.deliveryTag == targetSeqNo {
+				let rest: List[PublisherConfirm] = []
+				var j: I64 = 0
+				for j < cs.Len() {
+					if j != i {
+						rest.Push(cs[j])
+					}
+					j += 1
+				}
+				cs.Clear()
+				var k: I64 = 0
+				for k < rest.Len() {
+					cs.Push(rest[k])
+					k += 1
+				}
+			}
+			return .Some(c)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun PopQueuedDelivery(ch: ^AmqpChannelState) -> ?Delivery {
+	let ds = (*ch).deliveries
+	if ds.Len() == 0 { return .None }
+	let first = ds[0]
+	let rest: List[Delivery] = []
+	var i: I64 = 1
+	for i < ds.Len() {
+		rest.Push(ds[i])
+		i += 1
+	}
+	ds.Clear()
+	var j: I64 = 0
+	for j < rest.Len() {
+		ds.Push(rest[j])
+		j += 1
+	}
+	.Some(first)
+}
+
+pub struct AmqpChannel {
+	conn: ^AmqpConnState
+	state: ^AmqpChannelState
+}
+
+def AmqpChannel {
+	/// An AMQP 0-9-1 multiplexed channel supporting exchange/queue management,
+	/// QoS, publisher confirms, publishing, `Basic.Get`, and `Basic.Consume`.
+
+	fun EnsureOpen(self) -> Unit ! AmqpError {
+		if (*self.conn).closed {
+			return .Err(AmqpError.Client("amqp: connection is closed"))
+		}
+		if (*self.state).closed {
+			return .Err(AmqpError.Client("amqp: channel " + I64ToString((*self.state).channelId as I64) + " is closed"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns this channel's AMQP channel number (`>= 1`).
+
+	pub fun ChannelId(self) -> U16 {
+		(*self.state).channelId
+	}
+
+	/// Returns `true` if this channel or its parent connection is closed.
+
+	pub fun IsClosed(self) -> Bool {
+		(*self.state).closed || (*self.conn).closed
+	}
+
+	/// Returns `true` if RabbitMQ publisher confirm mode has been enabled via `ConfirmSelect`.
+
+	pub fun IsConfirmMode(self) -> Bool {
+		(*self.state).confirmMode
+	}
+
+	/// Declares an exchange (`Exchange.Declare` / `Exchange.DeclareOk`).
+
+	pub fun ExchangeDeclare(self, name: String, kind: String, durable: Bool, autoDelete: Bool, isInternal: Bool, passive: Bool, args: FieldTable) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDeclare(ExchangeDeclareArgs{
+			exchange: name
+			kind: kind
+			passive: passive
+			durable: durable
+			autoDelete: autoDelete
+			isInternal: isInternal
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ExchangeDeclareOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Exchange.DeclareOk"))
+		}
+	}
+
+	/// Deletes an exchange (`Exchange.Delete` / `Exchange.DeleteOk`).
+
+	pub fun ExchangeDelete(self, name: String, ifUnused: Bool) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDelete(ExchangeDeleteArgs{ exchange: name; ifUnused: ifUnused; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ExchangeDeleteOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Exchange.DeleteOk"))
+		}
+	}
+
+	/// Declares a queue (`Queue.Declare` / `Queue.DeclareOk`) and returns its `QueueInfo`.
+
+	pub fun QueueDeclare(self, name: String, durable: Bool, exclusive: Bool, autoDelete: Bool, passive: Bool, args: FieldTable) -> QueueInfo ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDeclare(QueueDeclareArgs{
+			queue: name
+			passive: passive
+			durable: durable
+			exclusive: exclusive
+			autoDelete: autoDelete
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueDeclareOk(ok) => .Ok(QueueInfo{
+				name: ok.queue
+				messageCount: ok.messageCount
+				consumerCount: ok.consumerCount
+			})
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.DeclareOk"))
+		}
+	}
+
+	/// Binds `queue` to `exchange` with `routingKey` (`Queue.Bind` / `Queue.BindOk`).
+
+	pub fun QueueBind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueBind(QueueBindArgs{
+			queue: queue
+			exchange: exchange
+			routingKey: routingKey
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueBindOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.BindOk"))
+		}
+	}
+
+	/// Unbinds `queue` from `exchange` with `routingKey` (`Queue.Unbind` / `Queue.UnbindOk`).
+
+	pub fun QueueUnbind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueUnbind(QueueUnbindArgs{
+			queue: queue
+			exchange: exchange
+			routingKey: routingKey
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueUnbindOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.UnbindOk"))
+		}
+	}
+
+	/// Purges all ready messages from `queue` (`Queue.Purge` / `Queue.PurgeOk`), returning the count removed.
+
+	pub fun QueuePurge(self, queue: String) -> U32 ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueuePurge(QueuePurgeArgs{ queue: queue; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueuePurgeOk(ok) => .Ok(ok.messageCount)
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.PurgeOk"))
+		}
+	}
+
+	/// Deletes `queue` (`Queue.Delete` / `Queue.DeleteOk`), returning the number of purged messages.
+
+	pub fun QueueDelete(self, queue: String, ifUnused: Bool, ifEmpty: Bool) -> U32 ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDelete(QueueDeleteArgs{
+			queue: queue
+			ifUnused: ifUnused
+			ifEmpty: ifEmpty
+			noWait: false
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueDeleteOk(ok) => .Ok(ok.messageCount)
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.DeleteOk"))
+		}
+	}
+
+	/// Configures channel quality-of-service prefetch limits (`Basic.Qos` / `Basic.QosOk`).
+
+	pub fun Qos(self, prefetchCount: U16, prefetchSize: U32, global: Bool) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicQos(BasicQosArgs{
+			prefetchSize: prefetchSize
+			prefetchCount: prefetchCount
+			global: global
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicQosOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.QosOk"))
+		}
+	}
+
+	/// Enables RabbitMQ publisher confirms on this channel (`Confirm.Select` / `Confirm.SelectOk`).
+
+	pub fun ConfirmSelect(self) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ConfirmSelect(ConfirmSelectArgs{ noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ConfirmSelectOk => {
+				(*self.state).confirmMode = true
+				.Ok(.())
+			}
+			_ => .Err(AmqpError.Protocol("amqp: expected Confirm.SelectOk"))
+		}
+	}
+
+	/// Sends `Basic.Publish`, the Content Header frame, and any multi-frame Content Body chunks
+	/// without waiting for a broker confirmation. Returns the 1-based publish sequence number when
+	/// publisher confirm mode is active, or `0` otherwise.
+
+	pub fun PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+		try self.EnsureOpen()
+		let chId = (*self.state).channelId
+		let frameMax = (*self.conn).frameMax
+
+		var seqNo: U64 = 0 as U64
+		if (*self.state).confirmMode {
+			(*self.state).nextPublishSeqNo = (*self.state).nextPublishSeqNo + 1 as U64
+			seqNo = (*self.state).nextPublishSeqNo
+		}
+
+		// Assemble Method + Header + Body frames into one contiguous wire write for efficiency.
+		let wire: List[U8] = []
+		let pubFrame = try EncodeMethodFrame(chId, .BasicPublish(BasicPublishArgs{
+			exchange: exchange
+			routingKey: routingKey
+			mandatory: mandatory
+			immediate: immediate
+		}))
+		PushBytes(wire, EncodeFrame(pubFrame))
+
+		let hdrPayload = try EncodeContentHeader(CLASS_BASIC, body.Len() as U64, props)
+		let hdrFrame = Frame{ frameType: .Header; channel: chId; payload: hdrPayload }
+		PushBytes(wire, EncodeFrame(hdrFrame))
+
+		let bodyFrames = SplitBodyFrames(chId, body, frameMax)
+		var i: I64 = 0
+		for i < bodyFrames.Len() {
+			PushBytes(wire, EncodeFrame(bodyFrames[i]))
+			i += 1
+		}
+
+		try SendAllBytes((*self.conn).stream, wire)
+		.Ok(seqNo)
+	}
+
+	/// Waits for the broker's publisher confirmation (`Basic.Ack` or `Basic.Nack`) covering `targetSeqNo`.
+
+	pub fun WaitForConfirm(self, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+		try self.EnsureOpen()
+		if !(*self.state).confirmMode {
+			return .Err(AmqpError.Client("amqp: channel is not in publisher confirm mode"))
+		}
+		for {
+			if let .Some(c) = TakeQueuedConfirm(self.state, targetSeqNo) {
+				return .Ok(c)
+			}
+			let f = try ReadNextFrameForChannel(self.conn, (*self.state).channelId)
+			if f.frameType != .Method {
+				return .Err(AmqpError.Protocol("amqp: unexpected non-method frame while awaiting publisher confirm"))
+			}
+			let m = try DecodeMethod(f.payload)
+			let handled = try HandleAsyncChannelMethod(self.conn, self.state, m)
+			if !handled {
+				return .Err(AmqpError.Protocol("amqp: unexpected method while awaiting publisher confirm"))
+			}
+		}
+		.Err(AmqpError.Client("amqp: channel closed"))
+	}
+
+	/// Publishes a message with `props` and `body` to `exchange` / `routingKey`.
+	///
+	/// When `ConfirmSelect()` has been enabled on this channel, automatically waits for the
+	/// broker's publisher confirmation and returns `AmqpError.PublishNack` if the broker nacks it.
+
+	pub fun Publish(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Unit ! AmqpError {
+		let seqNo = try self.PublishAsync(exchange, routingKey, mandatory, immediate, props, body)
+		if (*self.state).confirmMode {
+			let confirm = try self.WaitForConfirm(seqNo)
+			if !confirm.ack { return .Err(AmqpError.PublishNack(confirm.deliveryTag)) }
+		}
+		.Ok(.())
+	}
+
+	/// Synchronously fetches a single message from `queue` (`Basic.Get`).
+	/// Returns `.Ok(.None)` when the queue is empty (`Basic.GetEmpty`).
+
+	pub fun BasicGet(self, queue: String, noAck: Bool) -> ?Delivery ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicGet(BasicGetArgs{ queue: queue; noAck: noAck }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicGetEmpty(_) => .Ok(.None)
+			.BasicGetOk(ok) => {
+				let content = try ReadContentForChannel(self.conn, (*self.state).channelId)
+				.Ok(.Some(Delivery{
+					consumerTag: ""
+					deliveryTag: ok.deliveryTag
+					redelivered: ok.redelivered
+					exchange: ok.exchange
+					routingKey: ok.routingKey
+					properties: content.0
+					body: content.1
+					messageCount: ok.messageCount
+				}))
+			}
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.GetOk or Basic.GetEmpty"))
+		}
+	}
+
+	/// Registers a consumer on `queue` (`Basic.Consume` / `Basic.ConsumeOk`) and returns
+	/// the broker-assigned (or confirmed) consumer tag.
+
+	pub fun BasicConsume(self, queue: String, consumerTag: String, noLocal: Bool, noAck: Bool, exclusive: Bool, args: FieldTable) -> String ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicConsume(BasicConsumeArgs{
+			queue: queue
+			consumerTag: consumerTag
+			noLocal: noLocal
+			noAck: noAck
+			exclusive: exclusive
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicConsumeOk(ok) => .Ok(ok.consumerTag)
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.ConsumeOk"))
+		}
+	}
+
+	/// Cancels an active consumer (`Basic.Cancel` / `Basic.CancelOk`).
+
+	pub fun BasicCancel(self, consumerTag: String) -> String ! AmqpError {
+		try self.EnsureOpen()
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicCancel(BasicCancelArgs{ consumerTag: consumerTag; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicCancelOk(ok) => .Ok(ok.consumerTag)
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.CancelOk"))
+		}
+	}
+
+	/// Blocks until the next `Basic.Deliver` message arrives on this channel and returns it.
+
+	pub fun NextDelivery(self) -> Delivery ! AmqpError {
+		try self.EnsureOpen()
+		for {
+			if let .Some(d) = PopQueuedDelivery(self.state) {
+				return .Ok(d)
+			}
+			let f = try ReadNextFrameForChannel(self.conn, (*self.state).channelId)
+			if f.frameType != .Method {
+				return .Err(AmqpError.Protocol("amqp: expected Method frame while awaiting delivery"))
+			}
+			let m = try DecodeMethod(f.payload)
+			let handled = try HandleAsyncChannelMethod(self.conn, self.state, m)
+			if !handled {
+				return .Err(AmqpError.Protocol("amqp: unexpected method while awaiting delivery"))
+			}
+		}
+		.Err(AmqpError.Client("amqp: channel closed"))
+	}
+
+	/// Acknowledges one or multiple delivered messages (`Basic.Ack`).
+
+	pub fun Ack(self, deliveryTag: U64, multiple: Bool) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicAck(BasicAckArgs{ deliveryTag: deliveryTag; multiple: multiple }))
+	}
+
+	/// Negatively acknowledges one or multiple delivered messages (`Basic.Nack`, RabbitMQ extension).
+
+	pub fun Nack(self, deliveryTag: U64, multiple: Bool, requeue: Bool) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicNack(BasicNackArgs{ deliveryTag: deliveryTag; multiple: multiple; requeue: requeue }))
+	}
+
+	/// Rejects a single delivered message (`Basic.Reject`).
+
+	pub fun Reject(self, deliveryTag: U64, requeue: Bool) -> Unit ! AmqpError {
+		try self.EnsureOpen()
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicReject(BasicRejectArgs{ deliveryTag: deliveryTag; requeue: requeue }))
+	}
+
+	/// Drains and returns any asynchronous `Basic.Return` messages received on this channel.
+
+	pub fun TakeReturnedMessages(self) -> List[ReturnedMessage] {
+		let out: List[ReturnedMessage] = []
+		let rs = (*self.state).returns
+		var i: I64 = 0
+		for i < rs.Len() {
+			out.Push(rs[i])
+			i += 1
+		}
+		rs.Clear()
+		out
+	}
+
+	/// Gracefully closes this channel (`Channel.Close` / `Channel.CloseOk`).
+
+	pub fun Close(self) -> Unit ! AmqpError {
+		self.CloseWithReply(REPLY_SUCCESS, "Normal shutdown")
+	}
+
+	/// Gracefully closes this channel with an explicit reply code and reason text.
+
+	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
+		if (*self.state).closed || (*self.conn).closed {
+			(*self.state).closed = true
+			return .Ok(.())
+		}
+		let chId = (*self.state).channelId
+		try SendMethodRaw(self.conn, chId, .ChannelClose(ChannelCloseArgs{
+			replyCode: replyCode
+			replyText: replyText
+			classId: 0 as U16
+			methodId: 0 as U16
+		}))
+		for {
+			let f = match ReadNextFrameForChannel(self.conn, chId) {
+				.Ok(frame) => frame
+				.Err(e) => {
+					(*self.state).closed = true
+					return .Err(e)
+				}
+			}
+			if f.frameType == .Method {
+				if let .Ok(m) = DecodeMethod(f.payload) {
+					match m {
+						.ChannelCloseOk => {
+							(*self.state).closed = true
+							return .Ok(.())
+						}
+						.ChannelClose(_) => {
+							_ = SendMethodRaw(self.conn, chId, .ChannelCloseOk)
+							(*self.state).closed = true
+							return .Ok(.())
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+}

@@ -1,0 +1,791 @@
+//! Offline unit tests for the pure-Lin AMQP 0-9-1 codec, FieldTable, BasicProperties,
+//! URL parser, and method codecs. Compiles and runs on all Lin targets.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestProtocolHeaderAndFrameCodec(t: ^testing.Test) {
+	let hdr = EncodeProtocolHeader()
+	t.Equal(hdr.Len(), 8)
+	t.Assert(ValidateProtocolHeader(hdr), "valid AMQP 0-9-1 header must pass")
+	t.Assert(!ValidateProtocolHeader([b'A', b'M', b'Q', b'P', 0 as U8, 0 as U8, 9 as U8, 0 as U8]), "wrong revision must fail")
+	t.Assert(!ValidateProtocolHeader([b'A', b'M', b'Q', b'P']), "short header must fail")
+
+	// Method, Header, Body, and Heartbeat frame round-trips.
+	let payload: List[U8] = [0x00 as U8, 0x0A as U8, 0x00 as U8, 0x0A as U8, 0xFF as U8]
+	let fMethod = Frame{ frameType: .Method; channel: 3 as U16; payload: payload }
+	let wireMethod = EncodeFrame(fMethod)
+	t.Equal(wireMethod.Len(), 8 + payload.Len())
+	t.Assert(wireMethod[0] == FRAME_METHOD, "frame type byte must be 1")
+	t.Assert(wireMethod[wireMethod.Len() - 1] == FRAME_END, "frame-end must be 0xCE")
+
+	// Partial buffer returns .Ok(.None).
+	match DecodeFrame(SliceBytes(wireMethod, 0, 6), 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected .Ok(.None) on partial frame header")
+	}
+	match DecodeFrame(SliceBytes(wireMethod, 0, wireMethod.Len() - 1), 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected .Ok(.None) on missing frame-end byte")
+	}
+
+	// Complete decode succeeds.
+	match DecodeFrame(wireMethod, 0) {
+		.Ok(.Some(pair)) => {
+			t.Assert(pair.0.frameType == .Method, "frameType mismatch")
+			t.Assert(pair.0.channel == 3 as U16, "channel mismatch")
+			t.Assert(BytesEqual(pair.0.payload, payload), "payload mismatch")
+			t.Equal(pair.1, wireMethod.Len())
+		}
+		_ => t.Fail("expected successful Method frame decode")
+	}
+
+	// Corrupted 0xCE frame-end marker MUST fail!
+	let badEnd: List[U8] = []
+	PushBytes(badEnd, wireMethod)
+	badEnd.Set(badEnd.Len() - 1, 0xCF as U8)
+	match DecodeFrame(badEnd, 0) {
+		.Err(_) => {}
+		_ => t.Fail("corrupted 0xCE frame-end must return an error")
+	}
+
+	// Unknown frame type byte MUST fail!
+	let badType: List[U8] = []
+	PushBytes(badType, wireMethod)
+	badType.Set(0, 99 as U8)
+	match DecodeFrame(badType, 0) {
+		.Err(_) => {}
+		_ => t.Fail("unknown frame type must return an error")
+	}
+
+	// Heartbeat frame round-trip and validation.
+	let hbWire = EncodeHeartbeatFrame()
+	t.Equal(hbWire.Len(), 8)
+	t.Assert(hbWire[0] == FRAME_HEARTBEAT, "heartbeat type must be 8")
+	t.Assert(hbWire[7] == FRAME_END, "heartbeat end must be 0xCE")
+	match DecodeFrame(hbWire, 0) {
+		.Ok(.Some(pair)) => {
+			t.Assert(pair.0.frameType == .Heartbeat, "expected Heartbeat frame")
+			t.Assert(pair.0.channel == 0 as U16, "heartbeat channel must be 0")
+			t.Equal(pair.0.payload.Len(), 0)
+		}
+		_ => t.Fail("heartbeat decode failed")
+	}
+
+	// Heartbeat on non-zero channel must be rejected.
+	let badHb: List[U8] = [FRAME_HEARTBEAT, 0 as U8, 1 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, FRAME_END]
+	match DecodeFrame(badHb, 0) {
+		.Err(_) => {}
+		_ => t.Fail("heartbeat on channel != 0 must fail")
+	}
+}
+
+@Test
+fun TestMultiFrameBodySplittingAndReassembly(t: ^testing.Test) {
+	// Empty body -> 0 Body frames.
+	let empty: List[U8] = []
+	let emptyFrames = SplitBodyFrames(1 as U16, empty, 4096 as U32)
+	t.Equal(emptyFrames.Len(), 0)
+	match ReassembleBodyFrames(emptyFrames, 0 as U64) {
+		.Ok(bs) => t.Equal(bs.Len(), 0)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 150,000-byte payload (> 128 KiB) with frameMax = 4096 (max payload = 4088).
+	let bigBody: List[U8] = []
+	var i: I64 = 0
+	for i < 150000 {
+		bigBody.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	let smallChunks = SplitBodyFrames(2 as U16, bigBody, 4096 as U32)
+	// ceil(150000 / 4088) = 37 frames
+	t.Equal(smallChunks.Len(), 37)
+	t.Equal(smallChunks[0].payload.Len(), 4088)
+	t.Assert(smallChunks[0].channel == 2 as U16, "chunk channel mismatch")
+	match ReassembleBodyFrames(smallChunks, 150000 as U64) {
+		.Ok(rebuilt) => t.Assert(BytesEqual(rebuilt, bigBody), "reassembled 150KB body mismatch")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Same 150,000-byte payload with RabbitMQ default frameMax = 131072 (max payload = 131064).
+	let defaultChunks = SplitBodyFrames(1 as U16, bigBody, DEFAULT_FRAME_MAX)
+	t.Equal(defaultChunks.Len(), 2)
+	t.Equal(defaultChunks[0].payload.Len(), 131064)
+	t.Equal(defaultChunks[1].payload.Len(), 150000 - 131064)
+	match ReassembleBodyFrames(defaultChunks, 150000 as U64) {
+		.Ok(rebuilt) => t.Assert(BytesEqual(rebuilt, bigBody), "reassembled default-frameMax body mismatch")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Expected size mismatch must fail.
+	match ReassembleBodyFrames(defaultChunks, 149999 as U64) {
+		.Err(_) => {}
+		.Ok(_) => t.Fail("expected body size mismatch error")
+	}
+}
+
+@Test
+fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
+	// ShortString max length guard (>255 must error).
+	let tooLongSb = StringBuilder.New()
+	var li: I64 = 0
+	for li < 256 {
+		tooLongSb.AppendByte(b'x')
+		li += 1
+	}
+	let tmpBuf: List[U8] = []
+	match EncodeShortString(tmpBuf, tooLongSb.Build()) {
+		.Err(_) => {}
+		.Ok(_) => t.Fail("short-string > 255 bytes must error")
+	}
+
+	// LongString with embedded NUL bytes.
+	let rawStr = EncodePlainSaslResponse("alice", "s3cr3t")
+	t.Equal(rawStr.Len(), 13)
+	let lsBuf: List[U8] = []
+	EncodeLongString(lsBuf, rawStr)
+	match DecodeLongString(lsBuf, 0) {
+		.Ok(res) => {
+			t.Equal(res.0, rawStr)
+			t.Equal(res.1, lsBuf.Len())
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Build a nested FieldTable exercising every FieldValue variant.
+	var inner = FieldTable.New()
+	inner.Set("flag_true", .Bool(true))
+	inner.Set("flag_false", .Bool(false))
+	inner.Set("nested_str", .LongString("hello-amqp"))
+
+	let arr: List[FieldValue] = [.I32(-42 as I32), .LongString("elem"), .Bool(true), .Void, .FieldTable(inner)]
+
+	var tbl = FieldTable.New()
+	tbl.Set("v_bool", .Bool(true))
+	tbl.Set("v_i8", .I8(-120 as I8))
+	tbl.Set("v_u8", .U8(250 as U8))
+	tbl.Set("v_i16", .I16(-30000 as I16))
+	tbl.Set("v_u16", .U16(60000 as U16))
+	tbl.Set("v_i32", .I32(-2000000000 as I32))
+	tbl.Set("v_u32", .U32(4000000000 as U32))
+	tbl.Set("v_i64", .I64(-9000000000000 as I64))
+	tbl.Set("v_f32", .F32(3.25 as F32))
+	tbl.Set("v_f64", .F64(-12345.625))
+	tbl.Set("v_str", .LongString("lin-amqp-0-9-1"))
+	tbl.Set("v_bin", .ByteArray([0x00 as U8, 0xDE as U8, 0xAD as U8, 0xFF as U8]))
+	tbl.Set("v_dec", .Decimal(2 as U8, 12345 as I32))
+	tbl.Set("v_arr", .FieldArray(arr))
+	tbl.Set("v_ts", .Timestamp(1700000000 as U64))
+	tbl.Set("v_tbl", .FieldTable(inner))
+	tbl.Set("v_void", .Void)
+
+	// Verify in-place Set overwrite and Remove.
+	tbl.Set("temp_key", .LongString("remove-me"))
+	t.Assert(tbl.Has("temp_key"), "temp_key must exist")
+	t.Assert(tbl.Remove("temp_key"), "Remove must return true")
+	t.Assert(!tbl.Has("temp_key"), "temp_key must be removed")
+
+	let encoded = match tbl.Encode() {
+
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail("FieldTable.Encode failed: " + e.ToString())
+			return
+		}
+	}
+
+	let decoded = match FieldTable.Decode(encoded, 0) {
+
+		.Ok(pair) => {
+			t.Equal(pair.1, encoded.Len())
+			pair.0
+		}
+		.Err(e) => {
+			t.Fail("FieldTable.Decode failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(decoded.Len(), 17)
+	match decoded.GetBool("v_bool") {
+		.Some(v) => t.Assert(v, "v_bool must be true")
+		.None => t.Fail("missing v_bool")
+	}
+	match decoded.Get("v_i8") {
+		.Some(.I8(v)) => t.Assert(v == -120 as I8, "v_i8 mismatch")
+		_ => t.Fail("v_i8 variant mismatch")
+	}
+	match decoded.Get("v_u8") {
+		.Some(.U8(v)) => t.Assert(v == 250 as U8, "v_u8 mismatch")
+		_ => t.Fail("v_u8 variant mismatch")
+	}
+	match decoded.Get("v_i16") {
+		.Some(.I16(v)) => t.Assert(v == -30000 as I16, "v_i16 mismatch")
+		_ => t.Fail("v_i16 variant mismatch")
+	}
+	match decoded.Get("v_u16") {
+		.Some(.U16(v)) => t.Assert(v == 60000 as U16, "v_u16 mismatch")
+		_ => t.Fail("v_u16 variant mismatch")
+	}
+	match decoded.Get("v_i32") {
+		.Some(.I32(v)) => t.Assert(v == -2000000000 as I32, "v_i32 mismatch")
+		_ => t.Fail("v_i32 variant mismatch")
+	}
+	match decoded.Get("v_u32") {
+		.Some(.U32(v)) => t.Assert(v == 4000000000 as U32, "v_u32 mismatch")
+		_ => t.Fail("v_u32 variant mismatch")
+	}
+	match decoded.GetI64("v_i64") {
+		.Some(v) => t.Equal(v, -9000000000000)
+		.None => t.Fail("v_i64 mismatch")
+	}
+	match decoded.Get("v_f32") {
+		.Some(.F32(v)) => t.Assert(F32ToBits(v) == F32ToBits(3.25 as F32), "v_f32 bits mismatch")
+		_ => t.Fail("v_f32 variant mismatch")
+	}
+	match decoded.Get("v_f64") {
+		.Some(.F64(v)) => t.Assert(F64ToBits(v) == F64ToBits(-12345.625), "v_f64 bits mismatch")
+		_ => t.Fail("v_f64 variant mismatch")
+	}
+	match decoded.GetString("v_str") {
+		.Some(v) => t.Equal(v, "lin-amqp-0-9-1")
+		.None => t.Fail("v_str mismatch")
+	}
+	match decoded.Get("v_bin") {
+		.Some(.ByteArray(bs)) => t.Assert(BytesEqual(bs, [0x00 as U8, 0xDE as U8, 0xAD as U8, 0xFF as U8]), "v_bin mismatch")
+		_ => t.Fail("v_bin variant mismatch")
+	}
+	match decoded.Get("v_dec") {
+		.Some(.Decimal(sc, un)) => {
+			t.Assert(sc == 2 as U8, "decimal scale mismatch")
+			t.Assert(un == 12345 as I32, "decimal unscaled mismatch")
+		}
+		_ => t.Fail("v_dec variant mismatch")
+	}
+	match decoded.Get("v_arr") {
+		.Some(.FieldArray(items)) => {
+			t.Equal(items.Len(), 5)
+			match items[4] {
+				.FieldTable(nt) => {
+					match nt.GetString("nested_str") {
+						.Some(ns) => t.Equal(ns, "hello-amqp")
+						.None => t.Fail("nested array table string missing")
+					}
+				}
+				_ => t.Fail("expected nested FieldTable in FieldArray[4]")
+			}
+		}
+		_ => t.Fail("v_arr variant mismatch")
+	}
+	match decoded.Get("v_ts") {
+		.Some(.Timestamp(ts)) => t.Assert(ts == 1700000000 as U64, "v_ts mismatch")
+		_ => t.Fail("v_ts variant mismatch")
+	}
+	match decoded.GetTable("v_tbl") {
+		.Some(sub) => {
+			match sub.GetBool("flag_false") {
+				.Some(fb) => t.Assert(!fb, "flag_false must be false")
+				.None => t.Fail("missing flag_false")
+			}
+		}
+		.None => t.Fail("v_tbl missing")
+	}
+	match decoded.Get("v_void") {
+		.Some(.Void) => {}
+		_ => t.Fail("v_void variant mismatch")
+	}
+}
+
+@Test
+fun TestBasicPropertiesFlagsAndRoundTrip(t: ^testing.Test) {
+	// Empty properties produce flags == 0 and a 14-byte header payload.
+	let emptyProps = BasicProperties.Empty()
+	t.Assert(emptyProps.Flags() == 0 as U16, "empty properties flags must be 0")
+	let emptyWire = match EncodeContentHeader(CLASS_BASIC, 0 as U64, emptyProps) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(emptyWire.Len(), 14)
+	match DecodeContentHeader(emptyWire) {
+		.Ok(ch) => {
+			t.Assert(ch.classId == CLASS_BASIC, "classId mismatch")
+			t.Assert(ch.bodySize == 0 as U64, "bodySize mismatch")
+			t.Assert(ch.properties.Flags() == 0 as U16, "decoded empty flags mismatch")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Full BasicProperties with all 14 fields including nested headers table.
+	var hdrs = FieldTable.New()
+	hdrs.Set("x-trace-id", .LongString("trace-99"))
+	hdrs.Set("x-retry", .I32(3 as I32))
+
+	let fullProps = BasicProperties.Empty().WithContentType("application/json").WithContentEncoding("utf-8").WithHeaders(hdrs).WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(7 as U8).WithCorrelationId("corr-42").WithReplyTo("reply.queue").WithExpiration("60000").WithMessageId("msg-123").WithTimestamp(1712345678 as U64).WithType("order.created").WithUserId("guest").WithAppId("lin-orders").WithClusterId("cluster-1")
+
+	let expectedFlags: U16 = 0xFFFC as U16
+	t.Assert(fullProps.Flags() == expectedFlags, "all 14 property flags must equal 0xFFFC")
+
+	let fullWire = match EncodeContentHeader(CLASS_BASIC, 204800 as U64, fullProps) {
+
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	match DecodeContentHeader(fullWire) {
+		.Ok(ch) => {
+			t.Assert(ch.classId == CLASS_BASIC, "classId mismatch")
+			t.Assert(ch.bodySize == 204800 as U64, "bodySize mismatch")
+			let p = ch.properties
+			t.Assert(p.Flags() == expectedFlags, "round-trip flags mismatch")
+			match p.contentType {
+				.Some(v) => t.Equal(v, "application/json")
+				.None => t.Fail("contentType")
+			}
+			match p.contentEncoding {
+				.Some(v) => t.Equal(v, "utf-8")
+				.None => t.Fail("contentEncoding")
+			}
+			match p.headers {
+				.Some(ht) => {
+					match ht.GetString("x-trace-id") {
+						.Some(v) => t.Equal(v, "trace-99")
+						.None => t.Fail("x-trace-id")
+					}
+					match ht.GetI64("x-retry") {
+						.Some(v) => t.Equal(v, 3)
+						.None => t.Fail("x-retry")
+					}
+				}
+				.None => t.Fail("headers missing")
+			}
+			match p.deliveryMode {
+				.Some(v) => t.Assert(v == 2 as U8, "deliveryMode")
+				.None => t.Fail("deliveryMode")
+			}
+			match p.priority {
+				.Some(v) => t.Assert(v == 7 as U8, "priority")
+				.None => t.Fail("priority")
+			}
+			match p.correlationId {
+				.Some(v) => t.Equal(v, "corr-42")
+				.None => t.Fail("correlationId")
+			}
+			match p.replyTo {
+				.Some(v) => t.Equal(v, "reply.queue")
+				.None => t.Fail("replyTo")
+			}
+			match p.expiration {
+				.Some(v) => t.Equal(v, "60000")
+				.None => t.Fail("expiration")
+			}
+			match p.messageId {
+				.Some(v) => t.Equal(v, "msg-123")
+				.None => t.Fail("messageId")
+			}
+			match p.timestamp {
+				.Some(v) => t.Assert(v == 1712345678 as U64, "timestamp")
+				.None => t.Fail("timestamp")
+			}
+			match p.msgType {
+				.Some(v) => t.Equal(v, "order.created")
+				.None => t.Fail("msgType")
+			}
+			match p.userId {
+				.Some(v) => t.Equal(v, "guest")
+				.None => t.Fail("userId")
+			}
+			match p.appId {
+				.Some(v) => t.Equal(v, "lin-orders")
+				.None => t.Fail("appId")
+			}
+			match p.clusterId {
+				.Some(v) => t.Equal(v, "cluster-1")
+				.None => t.Fail("clusterId")
+			}
+		}
+		.Err(e) => t.Fail("DecodeContentHeader failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseAmqpUrl(t: ^testing.Test) {
+	// Default host/port/creds/vhost.
+	match ParseAmqpUrl("amqp://localhost") {
+		.Ok(c) => {
+			t.Equal(c.host, "localhost")
+			t.Equal(c.port, 5672)
+			t.Equal(c.user, "guest")
+			t.Equal(c.password, "guest")
+			t.Equal(c.vhost, "/")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Percent-encoded %2F vhost and custom credentials/port.
+	match ParseAmqpUrl("amqp://admin:p%40ss%3A1@127.0.0.1:15672/%2F") {
+		.Ok(c) => {
+			t.Equal(c.host, "127.0.0.1")
+			t.Equal(c.port, 15672)
+			t.Equal(c.user, "admin")
+			t.Equal(c.password, "p@ss:1")
+			t.Equal(c.vhost, "/")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Named vhost with percent-encoded slash and query parameters.
+	match ParseAmqpUrl("amqp://svc:secret@mq.internal:5673/env%2Fprod?heartbeat=15&channel_max=64&frame_max=65536&connection_timeout=3000&read_timeout=5000") {
+		.Ok(c) => {
+			t.Equal(c.host, "mq.internal")
+			t.Equal(c.port, 5673)
+			t.Equal(c.user, "svc")
+			t.Equal(c.password, "secret")
+			t.Equal(c.vhost, "env/prod")
+			t.Assert(c.heartbeat == 15 as U16, "heartbeat mismatch")
+			t.Assert(c.channelMax == 64 as U16, "channelMax mismatch")
+			t.Assert(c.frameMax == 65536 as U32, "frameMax mismatch")
+			t.Equal(c.connectTimeoutMs, 3000)
+			t.Equal(c.readTimeoutMs, 5000)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// IPv6 bracketed literal.
+	match ParseAmqpUrl("amqp://[::1]:5679/myvhost") {
+		.Ok(c) => {
+			t.Equal(c.host, "::1")
+			t.Equal(c.port, 5679)
+			t.Equal(c.vhost, "myvhost")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Error cases.
+	if let .Ok(_) = ParseAmqpUrl("amqps://localhost:5671/") {
+		t.Fail("amqps:// should return TLS-not-supported error")
+	}
+	if let .Ok(_) = ParseAmqpUrl("http://localhost:5672/") {
+		t.Fail("non-amqp scheme should fail")
+	}
+	if let .Ok(_) = ParseAmqpUrl("amqp://localhost:99999/") {
+		t.Fail("port > 65535 should fail")
+	}
+	if let .Ok(_) = ParseAmqpUrl("amqp://localhost/?frame_max=1024") {
+		t.Fail("frame_max < 4096 should fail")
+	}
+}
+
+fun RoundTripMethod(t: ^testing.Test, m: AmqpMethod) -> ?AmqpMethod {
+	let encoded = match EncodeMethod(m) {
+		.Ok(bs) => bs
+		.Err(e) => {
+			t.Fail("EncodeMethod failed: " + e.ToString())
+			return .None
+		}
+	}
+	match DecodeMethod(encoded) {
+		.Ok(dec) => .Some(dec)
+		.Err(e) => {
+			t.Fail("DecodeMethod failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+@Test
+fun TestAllMethodCodecsRoundTrip(t: ^testing.Test) {
+	// Connection.*
+	var sp = FieldTable.New()
+	sp.Set("product", .LongString("RabbitMQ"))
+	match RoundTripMethod(t, .ConnectionStart(ConnectionStartArgs{
+		versionMajor: 0 as U8
+		versionMinor: 9 as U8
+		serverProperties: sp
+		mechanisms: "PLAIN AMQPLAIN"
+		locales: "en_US"
+	})) {
+		.Some(.ConnectionStart(a)) => {
+			t.Assert(a.versionMajor == 0 as U8 && a.versionMinor == 9 as U8, "version mismatch")
+			t.Equal(a.mechanisms, "PLAIN AMQPLAIN")
+			t.Equal(a.locales, "en_US")
+		}
+		_ => t.Fail("ConnectionStart round-trip failed")
+	}
+
+	match RoundTripMethod(t, .ConnectionStartOk(ConnectionStartOkArgs{
+		clientProperties: FieldTable.New()
+		mechanism: "PLAIN"
+		response: EncodePlainSaslResponse("guest", "guest")
+		locale: "en_US"
+	})) {
+		.Some(.ConnectionStartOk(a)) => {
+			t.Equal(a.mechanism, "PLAIN")
+			t.Equal(a.locale, "en_US")
+			t.Equal(a.response.Len(), 12)
+		}
+		_ => t.Fail("ConnectionStartOk round-trip failed")
+	}
+
+	match RoundTripMethod(t, .ConnectionTune(ConnectionTuneArgs{
+		channelMax: 2047 as U16
+		frameMax: 131072 as U32
+		heartbeat: 60 as U16
+	})) {
+		.Some(.ConnectionTune(a)) => {
+			t.Assert(a.channelMax == 2047 as U16, "channelMax")
+			t.Assert(a.frameMax == 131072 as U32, "frameMax")
+			t.Assert(a.heartbeat == 60 as U16, "heartbeat")
+		}
+		_ => t.Fail("ConnectionTune round-trip failed")
+	}
+
+	match RoundTripMethod(t, .ConnectionTuneOk(ConnectionTuneOkArgs{ channelMax: 100 as U16; frameMax: 65536 as U32; heartbeat: 30 as U16 })) {
+		.Some(.ConnectionTuneOk(a)) => t.Assert(a.frameMax == 65536 as U32, "TuneOk frameMax")
+		_ => t.Fail("ConnectionTuneOk round-trip failed")
+	}
+
+	match RoundTripMethod(t, .ConnectionOpen(ConnectionOpenArgs{ virtualHost: "/prod" })) {
+		.Some(.ConnectionOpen(a)) => t.Equal(a.virtualHost, "/prod")
+		_ => t.Fail("ConnectionOpen round-trip failed")
+	}
+	match RoundTripMethod(t, .ConnectionOpenOk(ConnectionOpenOkArgs{ reserved1: "" })) {
+		.Some(.ConnectionOpenOk(_)) => {}
+		_ => t.Fail("ConnectionOpenOk round-trip failed")
+	}
+	match RoundTripMethod(t, .ConnectionClose(ConnectionCloseArgs{
+		replyCode: 200 as U16
+		replyText: "bye"
+		classId: 10 as U16
+		methodId: 50 as U16
+	})) {
+		.Some(.ConnectionClose(a)) => {
+			t.Assert(a.replyCode == 200 as U16, "replyCode")
+			t.Equal(a.replyText, "bye")
+		}
+		_ => t.Fail("ConnectionClose round-trip failed")
+	}
+	match RoundTripMethod(t, .ConnectionCloseOk) {
+		.Some(.ConnectionCloseOk) => {}
+		_ => t.Fail("ConnectionCloseOk round-trip failed")
+	}
+
+	// Channel.* (verify Channel.OpenOk uses 4-byte LongString -> total 8 bytes for empty reserved1!)
+	match RoundTripMethod(t, .ChannelOpen(ChannelOpenArgs{ reserved1: "" })) {
+		.Some(.ChannelOpen(_)) => {}
+		_ => t.Fail("ChannelOpen round-trip failed")
+	}
+	match EncodeMethod(.ChannelOpenOk(ChannelOpenOkArgs{ reserved1: "" })) {
+		.Ok(bs) => t.Equal(bs.Len(), 8)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match RoundTripMethod(t, .ChannelOpenOk(ChannelOpenOkArgs{ reserved1: "" })) {
+		.Some(.ChannelOpenOk(_)) => {}
+		_ => t.Fail("ChannelOpenOk round-trip failed")
+	}
+	match RoundTripMethod(t, .ChannelClose(ChannelCloseArgs{
+		replyCode: 404 as U16
+		replyText: "NOT_FOUND"
+		classId: 50 as U16
+		methodId: 10 as U16
+	})) {
+		.Some(.ChannelClose(a)) => t.Assert(a.replyCode == 404 as U16, "ChannelClose code")
+		_ => t.Fail("ChannelClose round-trip failed")
+	}
+	match RoundTripMethod(t, .ChannelCloseOk) {
+		.Some(.ChannelCloseOk) => {}
+		_ => t.Fail("ChannelCloseOk round-trip failed")
+	}
+
+	// Exchange.*
+	match RoundTripMethod(t, .ExchangeDeclare(ExchangeDeclareArgs{
+		exchange: "events"
+		kind: "topic"
+		passive: false
+		durable: true
+		autoDelete: false
+		isInternal: true
+		noWait: false
+		arguments: FieldTable.New()
+	})) {
+		.Some(.ExchangeDeclare(a)) => {
+			t.Equal(a.exchange, "events")
+			t.Equal(a.kind, "topic")
+			t.Assert(a.durable && a.isInternal && !a.passive && !a.autoDelete, "ExchangeDeclare flags")
+		}
+		_ => t.Fail("ExchangeDeclare round-trip failed")
+	}
+	match RoundTripMethod(t, .ExchangeDeclareOk) {
+		.Some(.ExchangeDeclareOk) => {}
+		_ => t.Fail("ExchangeDeclareOk")
+	}
+	match RoundTripMethod(t, .ExchangeDelete(ExchangeDeleteArgs{ exchange: "events"; ifUnused: true; noWait: false })) {
+		.Some(.ExchangeDelete(a)) => t.Assert(a.ifUnused && !a.noWait, "ExchangeDelete flags")
+		_ => t.Fail("ExchangeDelete")
+	}
+	match RoundTripMethod(t, .ExchangeDeleteOk) {
+		.Some(.ExchangeDeleteOk) => {}
+		_ => t.Fail("ExchangeDeleteOk")
+	}
+
+	// Queue.*
+	match RoundTripMethod(t, .QueueDeclare(QueueDeclareArgs{
+		queue: "jobs"
+		passive: false
+		durable: true
+		exclusive: false
+		autoDelete: true
+		noWait: false
+		arguments: FieldTable.New()
+	})) {
+		.Some(.QueueDeclare(a)) => t.Assert(a.queue == "jobs" && a.durable && a.autoDelete && !a.exclusive, "QueueDeclare")
+		_ => t.Fail("QueueDeclare")
+	}
+	match RoundTripMethod(t, .QueueDeclareOk(QueueDeclareOkArgs{ queue: "jobs"; messageCount: 7 as U32; consumerCount: 2 as U32 })) {
+		.Some(.QueueDeclareOk(a)) => t.Assert(a.messageCount == 7 as U32 && a.consumerCount == 2 as U32, "QueueDeclareOk")
+		_ => t.Fail("QueueDeclareOk")
+	}
+	match RoundTripMethod(t, .QueueBind(QueueBindArgs{
+		queue: "jobs"
+		exchange: "events"
+		routingKey: "job.*"
+		noWait: false
+		arguments: FieldTable.New()
+	})) {
+		.Some(.QueueBind(a)) => t.Equal(a.routingKey, "job.*")
+		_ => t.Fail("QueueBind")
+	}
+	match RoundTripMethod(t, .QueueBindOk) {
+		.Some(.QueueBindOk) => {}
+		_ => t.Fail("QueueBindOk")
+	}
+	match RoundTripMethod(t, .QueuePurge(QueuePurgeArgs{ queue: "jobs"; noWait: false })) {
+		.Some(.QueuePurge(a)) => t.Equal(a.queue, "jobs")
+		_ => t.Fail("QueuePurge")
+	}
+	match RoundTripMethod(t, .QueuePurgeOk(QueuePurgeOkArgs{ messageCount: 5 as U32 })) {
+		.Some(.QueuePurgeOk(a)) => t.Assert(a.messageCount == 5 as U32, "QueuePurgeOk")
+		_ => t.Fail("QueuePurgeOk")
+	}
+	match RoundTripMethod(t, .QueueDelete(QueueDeleteArgs{
+		queue: "jobs"
+		ifUnused: true
+		ifEmpty: true
+		noWait: false
+	})) {
+		.Some(.QueueDelete(a)) => t.Assert(a.ifUnused && a.ifEmpty && !a.noWait, "QueueDelete")
+		_ => t.Fail("QueueDelete")
+	}
+	match RoundTripMethod(t, .QueueDeleteOk(QueueDeleteOkArgs{ messageCount: 0 as U32 })) {
+		.Some(.QueueDeleteOk(a)) => t.Assert(a.messageCount == 0 as U32, "QueueDeleteOk")
+		_ => t.Fail("QueueDeleteOk")
+	}
+
+	// Basic.* & Confirm.*
+	match RoundTripMethod(t, .BasicQos(BasicQosArgs{ prefetchSize: 0 as U32; prefetchCount: 16 as U16; global: true })) {
+		.Some(.BasicQos(a)) => t.Assert(a.prefetchCount == 16 as U16 && a.global, "BasicQos")
+		_ => t.Fail("BasicQos")
+	}
+	match RoundTripMethod(t, .BasicQosOk) {
+		.Some(.BasicQosOk) => {}
+		_ => t.Fail("BasicQosOk")
+	}
+	match RoundTripMethod(t, .BasicConsume(BasicConsumeArgs{
+		queue: "jobs"
+		consumerTag: "ctag-1"
+		noLocal: false
+		noAck: false
+		exclusive: true
+		noWait: false
+		arguments: FieldTable.New()
+	})) {
+		.Some(.BasicConsume(a)) => t.Assert(a.consumerTag == "ctag-1" && a.exclusive && !a.noAck, "BasicConsume")
+		_ => t.Fail("BasicConsume")
+	}
+	match RoundTripMethod(t, .BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: "ctag-1" })) {
+		.Some(.BasicConsumeOk(a)) => t.Equal(a.consumerTag, "ctag-1")
+		_ => t.Fail("BasicConsumeOk")
+	}
+	match RoundTripMethod(t, .BasicCancel(BasicCancelArgs{ consumerTag: "ctag-1"; noWait: false })) {
+		.Some(.BasicCancel(a)) => t.Equal(a.consumerTag, "ctag-1")
+		_ => t.Fail("BasicCancel")
+	}
+	match RoundTripMethod(t, .BasicCancelOk(BasicCancelOkArgs{ consumerTag: "ctag-1" })) {
+		.Some(.BasicCancelOk(a)) => t.Equal(a.consumerTag, "ctag-1")
+		_ => t.Fail("BasicCancelOk")
+	}
+	match RoundTripMethod(t, .BasicPublish(BasicPublishArgs{
+		exchange: "events"
+		routingKey: "job.new"
+		mandatory: true
+		immediate: false
+	})) {
+		.Some(.BasicPublish(a)) => t.Assert(a.mandatory && !a.immediate && a.routingKey == "job.new", "BasicPublish")
+		_ => t.Fail("BasicPublish")
+	}
+	match RoundTripMethod(t, .BasicReturn(BasicReturnArgs{
+		replyCode: REPLY_NO_ROUTE
+		replyText: "NO_ROUTE"
+		exchange: "events"
+		routingKey: "missing"
+	})) {
+		.Some(.BasicReturn(a)) => t.Assert(a.replyCode == REPLY_NO_ROUTE && a.routingKey == "missing", "BasicReturn")
+		_ => t.Fail("BasicReturn")
+	}
+	match RoundTripMethod(t, .BasicDeliver(BasicDeliverArgs{
+		consumerTag: "ctag-1"
+		deliveryTag: 99 as U64
+		redelivered: true
+		exchange: "events"
+		routingKey: "job.new"
+	})) {
+		.Some(.BasicDeliver(a)) => t.Assert(a.deliveryTag == 99 as U64 && a.redelivered, "BasicDeliver")
+		_ => t.Fail("BasicDeliver")
+	}
+	match RoundTripMethod(t, .BasicGet(BasicGetArgs{ queue: "jobs"; noAck: true })) {
+		.Some(.BasicGet(a)) => t.Assert(a.queue == "jobs" && a.noAck, "BasicGet")
+		_ => t.Fail("BasicGet")
+	}
+	match RoundTripMethod(t, .BasicGetOk(BasicGetOkArgs{
+		deliveryTag: 5 as U64
+		redelivered: false
+		exchange: ""
+		routingKey: "jobs"
+		messageCount: 3 as U32
+	})) {
+		.Some(.BasicGetOk(a)) => t.Assert(a.deliveryTag == 5 as U64 && a.messageCount == 3 as U32, "BasicGetOk")
+		_ => t.Fail("BasicGetOk")
+	}
+	match RoundTripMethod(t, .BasicGetEmpty(BasicGetEmptyArgs{ clusterId: "" })) {
+		.Some(.BasicGetEmpty(_)) => {}
+		_ => t.Fail("BasicGetEmpty")
+	}
+	match RoundTripMethod(t, .BasicAck(BasicAckArgs{ deliveryTag: 42 as U64; multiple: true })) {
+		.Some(.BasicAck(a)) => t.Assert(a.deliveryTag == 42 as U64 && a.multiple, "BasicAck")
+		_ => t.Fail("BasicAck")
+	}
+	match RoundTripMethod(t, .BasicReject(BasicRejectArgs{ deliveryTag: 43 as U64; requeue: true })) {
+		.Some(.BasicReject(a)) => t.Assert(a.deliveryTag == 43 as U64 && a.requeue, "BasicReject")
+		_ => t.Fail("BasicReject")
+	}
+	match RoundTripMethod(t, .BasicNack(BasicNackArgs{ deliveryTag: 44 as U64; multiple: true; requeue: true })) {
+		.Some(.BasicNack(a)) => t.Assert(a.deliveryTag == 44 as U64 && a.multiple && a.requeue, "BasicNack")
+		_ => t.Fail("BasicNack")
+	}
+	match RoundTripMethod(t, .ConfirmSelect(ConfirmSelectArgs{ noWait: false })) {
+		.Some(.ConfirmSelect(a)) => t.Assert(!a.noWait, "ConfirmSelect")
+		_ => t.Fail("ConfirmSelect")
+	}
+	match RoundTripMethod(t, .ConfirmSelectOk) {
+		.Some(.ConfirmSelectOk) => {}
+		_ => t.Fail("ConfirmSelectOk")
+	}
+}

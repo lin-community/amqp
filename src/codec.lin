@@ -1,0 +1,1210 @@
+//! Pure-Lin AMQP 0-9-1 binary frame codec, ShortString / LongString codecs,
+//! FieldValue / FieldTable codecs, BasicProperties content-header codec, and
+//! multi-frame body splitting / reassembly.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+// --- Protocol Constants ---
+
+/// AMQP 0-9-1 protocol major version (`0`).
+pub const AMQP_PROTO_MAJOR: U8 = 0 as U8
+
+/// AMQP 0-9-1 protocol minor version (`9`).
+pub const AMQP_PROTO_MINOR: U8 = 9 as U8
+
+/// AMQP 0-9-1 protocol revision (`1`).
+pub const AMQP_PROTO_REVISION: U8 = 1 as U8
+
+/// Wire frame type: Method frame (`1`).
+pub const FRAME_METHOD: U8 = 1 as U8
+
+/// Wire frame type: Content Header frame (`2`).
+pub const FRAME_HEADER: U8 = 2 as U8
+
+/// Wire frame type: Content Body frame (`3`).
+pub const FRAME_BODY: U8 = 3 as U8
+
+/// Wire frame type: Heartbeat frame (`8`).
+pub const FRAME_HEARTBEAT: U8 = 8 as U8
+
+/// Mandatory AMQP 0-9-1 frame-end octet (`0xCE`).
+pub const FRAME_END: U8 = 0xCE as U8
+
+/// Per-frame wire overhead: 1-byte type + 2-byte channel + 4-byte size + 1-byte `0xCE` end.
+pub const FRAME_OVERHEAD: I64 = 8
+
+/// Minimum negotiated `frame-max` permitted by the AMQP 0-9-1 specification (4096 bytes).
+pub const MIN_FRAME_MAX: U32 = 4096 as U32
+
+/// Default `frame-max` matching RabbitMQ's default (131072 bytes = 128 KiB).
+pub const DEFAULT_FRAME_MAX: U32 = 131072 as U32
+
+/// BasicProperties bitmask flags (bits 15..2 in wire order).
+pub const PROP_CONTENT_TYPE: U16 = 0x8000 as U16
+pub const PROP_CONTENT_ENCODING: U16 = 0x4000 as U16
+pub const PROP_HEADERS: U16 = 0x2000 as U16
+pub const PROP_DELIVERY_MODE: U16 = 0x1000 as U16
+pub const PROP_PRIORITY: U16 = 0x0800 as U16
+pub const PROP_CORRELATION_ID: U16 = 0x0400 as U16
+pub const PROP_REPLY_TO: U16 = 0x0200 as U16
+pub const PROP_EXPIRATION: U16 = 0x0100 as U16
+pub const PROP_MESSAGE_ID: U16 = 0x0080 as U16
+pub const PROP_TIMESTAMP: U16 = 0x0040 as U16
+pub const PROP_TYPE: U16 = 0x0020 as U16
+pub const PROP_USER_ID: U16 = 0x0010 as U16
+pub const PROP_APP_ID: U16 = 0x0008 as U16
+pub const PROP_CLUSTER_ID: U16 = 0x0004 as U16
+
+/// Delivery mode constants for `BasicProperties.deliveryMode`.
+pub const DELIVERY_MODE_TRANSIENT: U8 = 1 as U8
+pub const DELIVERY_MODE_PERSISTENT: U8 = 2 as U8
+
+const MAX_FIELD_NESTING: I64 = 64
+
+// --- Byte & String Utilities ---
+
+/// Converts a raw byte list into a `String`, preserving all octets (`0x00..0xFF`).
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Converts a `String` into a `List[U8]` containing its raw bytes.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Returns `true` if two byte lists have identical length and contents.
+pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > buf.Len() { buf.Len() } else { end }
+	for i < limit {
+		out.Push(buf[i])
+		i += 1
+	}
+	out
+}
+
+fun PushBytes(dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	for i < src.Len() {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun PushStringBytes(dst: List[U8], s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+// --- Big-Endian Binary Integer & IEEE-754 Helpers ---
+
+/// Reinterprets an IEEE-754 `F32` as its raw 32-bit unsigned integer bit pattern.
+pub fun F32ToBits(v: F32) -> U32 {
+	unsafe {
+		var f: F32 = v
+		*(&f as *U32)
+	}
+}
+
+/// Reinterprets a raw 32-bit unsigned integer bit pattern as an IEEE-754 `F32`.
+pub fun F32FromBits(bits: U32) -> F32 {
+	unsafe {
+		var b: U32 = bits
+		*(&b as *F32)
+	}
+}
+
+/// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
+pub fun F64ToBits(v: F64) -> U64 {
+	unsafe {
+		var f: F64 = v
+		*(&f as *U64)
+	}
+}
+
+/// Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
+pub fun F64FromBits(bits: U64) -> F64 {
+	unsafe {
+		var b: U64 = bits
+		*(&b as *F64)
+	}
+}
+
+fun PushU16BE(buf: List[U8], v: U16) {
+	let u = v as U32
+	buf.Push((u >> 8 as U32 & 0xFF as U32) as U8)
+	buf.Push((u & 0xFF as U32) as U8)
+}
+
+fun PushI16BE(buf: List[U8], v: I16) {
+	PushU16BE(buf, v as U16)
+}
+
+fun PushU32BE(buf: List[U8], v: U32) {
+	buf.Push((v >> 24 as U32 & 0xFF as U32) as U8)
+	buf.Push((v >> 16 as U32 & 0xFF as U32) as U8)
+	buf.Push((v >> 8 as U32 & 0xFF as U32) as U8)
+	buf.Push((v & 0xFF as U32) as U8)
+}
+
+fun PushI32BE(buf: List[U8], v: I32) {
+	PushU32BE(buf, v as U32)
+}
+
+fun PushU64BE(buf: List[U8], v: U64) {
+	buf.Push((v >> 56 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 48 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 40 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 32 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 24 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 16 as U64 & 0xFF as U64) as U8)
+	buf.Push((v >> 8 as U64 & 0xFF as U64) as U8)
+	buf.Push((v & 0xFF as U64) as U8)
+}
+
+fun PushI64BE(buf: List[U8], v: I64) {
+	PushU64BE(buf, v as U64)
+}
+
+fun ReadU8At(buf: List[U8], off: I64) -> struct(U8, I64) ! AmqpError {
+	if off < 0 || off + 1 > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U8"))
+	}
+	.Ok(.(buf[off], off + 1))
+}
+
+fun ReadU16BEAt(buf: List[U8], off: I64) -> struct(U16, I64) ! AmqpError {
+	if off < 0 || off + 2 > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U16"))
+	}
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	.Ok(.((b0 << 8 as U32 | b1) as U16, off + 2))
+}
+
+fun ReadI16BEAt(buf: List[U8], off: I64) -> struct(I16, I64) ! AmqpError {
+	let r = try ReadU16BEAt(buf, off)
+	.Ok(.(r.0 as I16, r.1))
+}
+
+fun ReadU32BEAt(buf: List[U8], off: I64) -> struct(U32, I64) ! AmqpError {
+	if off < 0 || off + 4 > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U32"))
+	}
+	let b0 = buf[off] as U32
+	let b1 = buf[off + 1] as U32
+	let b2 = buf[off + 2] as U32
+	let b3 = buf[off + 3] as U32
+	.Ok(.(b0 << 24 as U32 | b1 << 16 as U32 | b2 << 8 as U32 | b3, off + 4))
+}
+
+fun ReadI32BEAt(buf: List[U8], off: I64) -> struct(I32, I64) ! AmqpError {
+	let r = try ReadU32BEAt(buf, off)
+	.Ok(.(r.0 as I32, r.1))
+}
+
+fun ReadU64BEAt(buf: List[U8], off: I64) -> struct(U64, I64) ! AmqpError {
+	if off < 0 || off + 8 > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U64"))
+	}
+	let b0 = buf[off] as U64
+	let b1 = buf[off + 1] as U64
+	let b2 = buf[off + 2] as U64
+	let b3 = buf[off + 3] as U64
+	let b4 = buf[off + 4] as U64
+	let b5 = buf[off + 5] as U64
+	let b6 = buf[off + 6] as U64
+	let b7 = buf[off + 7] as U64
+	let v = b0 << 56 as U64 | b1 << 48 as U64 | b2 << 40 as U64 | b3 << 32 as U64 | b4 << 24 as U64 | b5 << 16 as U64 | b6 << 8 as U64 | b7
+	.Ok(.(v, off + 8))
+}
+
+fun ReadI64BEAt(buf: List[U8], off: I64) -> struct(I64, I64) ! AmqpError {
+	let r = try ReadU64BEAt(buf, off)
+	.Ok(.(r.0 as I64, r.1))
+}
+
+// --- Protocol Header & Wire Frame Codec ---
+
+/// Returns the 8-byte AMQP 0-9-1 protocol header (`AMQP\x00\x00\x09\x01`).
+pub fun EncodeProtocolHeader() -> List[U8] {
+	[b'A', b'M', b'Q', b'P', 0 as U8, AMQP_PROTO_MAJOR, AMQP_PROTO_MINOR, AMQP_PROTO_REVISION]
+}
+
+/// Validates that `data` starts with the exact 8-byte AMQP 0-9-1 protocol header.
+pub fun ValidateProtocolHeader(data: List[U8]) -> Bool {
+	if data.Len() < 8 { return false }
+	data[0] == b'A' && data[1] == b'M' && data[2] == b'Q' && data[3] == b'P' && data[4] == 0 as U8 && data[5] == AMQP_PROTO_MAJOR && data[6] == AMQP_PROTO_MINOR && data[7] == AMQP_PROTO_REVISION
+}
+
+/// AMQP 0-9-1 wire frame kind.
+pub enum FrameType {
+	Method
+	Header
+	Body
+	Heartbeat
+}
+
+def FrameType {
+	/// Converts a `FrameType` into its wire octet (`1`, `2`, `3`, or `8`).
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.Method => FRAME_METHOD
+			.Header => FRAME_HEADER
+			.Body => FRAME_BODY
+			.Heartbeat => FRAME_HEARTBEAT
+		}
+	}
+
+	/// Parses a wire frame type octet into a `FrameType`.
+
+	pub fun FromU8(raw: U8) -> FrameType ! AmqpError {
+		if raw == FRAME_METHOD { return .Ok(.Method) }
+		if raw == FRAME_HEADER { return .Ok(.Header) }
+		if raw == FRAME_BODY { return .Ok(.Body) }
+		if raw == FRAME_HEARTBEAT { return .Ok(.Heartbeat) }
+		.Err(AmqpError.Protocol("amqp: unknown frame type: " + I64ToString(raw as I64)))
+	}
+}
+
+/// A decoded or outbound AMQP 0-9-1 wire frame.
+pub struct Frame {
+	pub frameType: FrameType
+	pub channel: U16
+	pub payload: List[U8]
+}
+
+/// Encodes a single `Frame` with its 7-byte header and trailing `0xCE` frame-end marker.
+pub fun EncodeFrame(frame: Frame) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(frame.frameType.ToU8())
+	PushU16BE(out, frame.channel)
+	PushU32BE(out, frame.payload.Len() as U32)
+	PushBytes(out, frame.payload)
+	out.Push(FRAME_END)
+	out
+}
+
+/// Encodes the 8-byte AMQP 0-9-1 Heartbeat frame on channel 0.
+pub fun EncodeHeartbeatFrame() -> List[U8] {
+	let empty: List[U8] = []
+	EncodeFrame(Frame{ frameType: .Heartbeat; channel: 0 as U16; payload: empty })
+}
+
+/// Incrementally decodes one AMQP 0-9-1 frame starting at `offset` in `buf`.
+///
+/// Returns `.Ok(.None)` when more bytes are required, `.Ok(.Some(.(frame, nextOffset)))`
+/// when a complete valid frame is decoded, or `.Err(...)` if the frame type is invalid
+/// or the trailing `0xCE` frame-end marker does not match.
+pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpError {
+	if offset < 0 || offset > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: invalid frame decode offset"))
+	}
+	let avail = buf.Len() - offset
+	if avail < 7 { return .Ok(.None) }
+	let ftype = try FrameType.FromU8(buf[offset])
+	let chRes = try ReadU16BEAt(buf, offset + 1)
+	let sizeRes = try ReadU32BEAt(buf, offset + 3)
+	let payloadLen = sizeRes.0 as I64
+	let totalLen = 7 + payloadLen + 1
+	if avail < totalLen { return .Ok(.None) }
+	let endByte = buf[offset + 7 + payloadLen]
+	if endByte != FRAME_END {
+		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + I64ToString(endByte as I64)))
+	}
+	if ftype == .Heartbeat && (chRes.0 != 0 as U16 || payloadLen != 0) {
+		return .Err(AmqpError.Protocol("amqp: malformed heartbeat frame (must use channel 0 and empty payload)"))
+	}
+	let payload = SliceBytes(buf, offset + 7, offset + 7 + payloadLen)
+	.Ok(.Some(.(Frame{ frameType: ftype; channel: chRes.0; payload: payload }, offset + totalLen)))
+}
+
+/// Splits a message body into one or more `FrameType.Body` frames respecting `frameMax`.
+///
+/// Per AMQP 0-9-1, an empty body produces zero Body frames. When `frameMax` is `0`
+/// (unlimited), `DEFAULT_FRAME_MAX` is used as a safe chunk cap.
+pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Frame] {
+	let frames: List[Frame] = []
+	if body.Len() == 0 { return frames }
+	let effectiveMax = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
+	let maxPayload = if effectiveMax > FRAME_OVERHEAD { effectiveMax - FRAME_OVERHEAD } else { DEFAULT_FRAME_MAX as I64 - FRAME_OVERHEAD }
+	var off: I64 = 0
+	for off < body.Len() {
+		var end = off + maxPayload
+		if end > body.Len() {
+			end = body.Len()
+		}
+		frames.Push(Frame{
+			frameType: .Body
+			channel: channel
+			payload: SliceBytes(body, off, end)
+		})
+		off = end
+	}
+	frames
+}
+
+/// Reassembles a sequence of `FrameType.Body` frames and validates the total size against `expectedSize`.
+pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < frames.Len() {
+		let f = frames[i]
+		if f.frameType != .Body {
+			return .Err(AmqpError.Protocol("amqp: expected Body frame during body reassembly"))
+		}
+		PushBytes(out, f.payload)
+		i += 1
+	}
+	if out.Len() as U64 != expectedSize {
+		return .Err(AmqpError.Protocol("amqp: body size mismatch: expected " + I64ToString(expectedSize as I64) + ", got " + I64ToString(out.Len())))
+	}
+	.Ok(out)
+}
+
+// --- ShortString & LongString Codecs ---
+
+/// Encodes an AMQP 0-9-1 `short-string` (1-byte length <= 255 + bytes).
+pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
+	if s.Len() > 255 {
+		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + I64ToString(s.Len()) + ")"))
+	}
+	buf.Push(s.Len() as U8)
+	PushStringBytes(buf, s)
+	.Ok(.())
+}
+
+/// Decodes an AMQP 0-9-1 `short-string` starting at `offset`.
+pub fun DecodeShortString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
+	let lenRes = try ReadU8At(buf, offset)
+	let slen = lenRes.0 as I64
+	let start = lenRes.1
+	if start + slen > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading short-string"))
+	}
+	let sb = StringBuilder.New()
+	var i = start
+	for i < start + slen {
+		sb.AppendByte(buf[i])
+		i += 1
+	}
+	.Ok(.(sb.Build(), start + slen))
+}
+
+/// Encodes an AMQP 0-9-1 `long-string` (4-byte big-endian length + bytes).
+pub fun EncodeLongString(buf: List[U8], s: String) {
+	PushU32BE(buf, s.Len() as U32)
+	PushStringBytes(buf, s)
+}
+
+/// Encodes raw bytes as an AMQP 0-9-1 `long-string`.
+pub fun EncodeLongBytes(buf: List[U8], bs: List[U8]) {
+	PushU32BE(buf, bs.Len() as U32)
+	PushBytes(buf, bs)
+}
+
+/// Decodes an AMQP 0-9-1 `long-string` starting at `offset`.
+pub fun DecodeLongString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
+	let lenRes = try ReadU32BEAt(buf, offset)
+	let slen = lenRes.0 as I64
+	let start = lenRes.1
+	if slen < 0 || start + slen > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string"))
+	}
+	let sb = StringBuilder.New()
+	var i = start
+	for i < start + slen {
+		sb.AppendByte(buf[i])
+		i += 1
+	}
+	.Ok(.(sb.Build(), start + slen))
+}
+
+/// Decodes an AMQP 0-9-1 `long-string` into raw bytes starting at `offset`.
+pub fun DecodeLongBytes(buf: List[U8], offset: I64) -> struct(List[U8], I64) ! AmqpError {
+	let lenRes = try ReadU32BEAt(buf, offset)
+	let slen = lenRes.0 as I64
+	let start = lenRes.1
+	if slen < 0 || start + slen > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string bytes"))
+	}
+	.Ok(.(SliceBytes(buf, start, start + slen), start + slen))
+}
+
+// --- FieldValue & FieldTable Codec (RabbitMQ / AMQP 0-9-1 Errata Tags) ---
+
+/// A typed value inside an AMQP 0-9-1 `FieldTable` or `FieldArray`.
+pub enum FieldValue {
+	Bool(Bool)
+	I8(I8)
+	U8(U8)
+	I16(I16)
+	U16(U16)
+	I32(I32)
+	U32(U32)
+	I64(I64)
+	F32(F32)
+	F64(F64)
+	LongString(String)
+	ByteArray(List[U8])
+	Decimal(U8, I32)
+	FieldArray(List[FieldValue])
+	Timestamp(U64)
+	FieldTable(FieldTable)
+	Void
+}
+
+/// A single key-value entry in a `FieldTable`.
+pub struct FieldEntry {
+	pub key: String
+	pub value: FieldValue
+}
+
+/// Ordered AMQP 0-9-1 key-value field table (used for headers, server/client properties, and arguments).
+pub struct FieldTable {
+	pub entries: List[FieldEntry]
+}
+
+def FieldTable {
+	/// Creates an empty `FieldTable`.
+	pub fun New() -> FieldTable {
+		let items: List[FieldEntry] = []
+		FieldTable{ entries: items }
+	}
+
+	/// Returns the number of entries in this table.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` if this table has no entries.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0
+	}
+
+	/// Inserts or updates `key` with `value`.
+
+	pub fun Set(var self, key: String, value: FieldValue) {
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key {
+				self.entries.Set(i, FieldEntry{ key: key; value: value })
+				return
+			}
+			i += 1
+		}
+		self.entries.Push(FieldEntry{ key: key; value: value })
+	}
+
+	/// Looks up `key` in this table.
+
+	pub fun Get(self, key: String) -> ?FieldValue {
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key { return .Some(self.entries[i].value) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns `true` if `key` is present in this table.
+
+	pub fun Has(self, key: String) -> Bool {
+		match self.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Removes `key` from this table if present, returning `true` when removed.
+
+	pub fun Remove(var self, key: String) -> Bool {
+		var found = false
+		let kept: List[FieldEntry] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key {
+				found = true
+			} else {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		if found {
+			self.entries.Clear()
+			var j: I64 = 0
+			for j < kept.Len() {
+				self.entries.Push(kept[j])
+				j += 1
+			}
+		}
+		found
+	}
+
+	/// Returns the `LongString` value for `key`, if present and of that variant.
+
+	pub fun GetString(self, key: String) -> ?String {
+		match self.Get(key) {
+			.Some(.LongString(s)) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Returns the `Bool` value for `key`, if present and of that variant.
+
+	pub fun GetBool(self, key: String) -> ?Bool {
+		match self.Get(key) {
+			.Some(.Bool(b)) => .Some(b)
+			_ => .None
+		}
+	}
+
+	/// Returns any integer value for `key` widened to `I64`, if present.
+
+	pub fun GetI64(self, key: String) -> ?I64 {
+		match self.Get(key) {
+			.Some(.I8(v)) => .Some(v as I64)
+			.Some(.U8(v)) => .Some(v as I64)
+			.Some(.I16(v)) => .Some(v as I64)
+			.Some(.U16(v)) => .Some(v as I64)
+			.Some(.I32(v)) => .Some(v as I64)
+			.Some(.U32(v)) => .Some(v as I64)
+			.Some(.I64(v)) => .Some(v)
+			_ => .None
+		}
+	}
+
+	/// Returns a nested `FieldTable` value for `key`, if present and of that variant.
+
+	pub fun GetTable(self, key: String) -> ?FieldTable {
+		match self.Get(key) {
+			.Some(.FieldTable(t)) => .Some(t)
+			_ => .None
+		}
+	}
+
+	/// Encodes this `FieldTable` into its AMQP 0-9-1 binary wire representation.
+
+	pub fun Encode(self) -> List[U8] ! AmqpError {
+		let out: List[U8] = []
+		try EncodeFieldTableInto(out, self, 0)
+		.Ok(out)
+	}
+
+	/// Decodes a `FieldTable` from `buf` starting at `offset`.
+
+	pub fun Decode(buf: List[U8], offset: I64) -> struct(FieldTable, I64) ! AmqpError {
+		DecodeFieldTableAt(buf, offset, 0)
+	}
+}
+
+fun EncodeFieldValueInto(buf: List[U8], val: FieldValue, depth: I64) -> Unit ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field value nesting depth exceeded"))
+	}
+	match val {
+		.Bool(v) => {
+			buf.Push(b't')
+			buf.Push(if v { 1 as U8 } else { 0 as U8 })
+		}
+		.I8(v) => {
+			buf.Push(b'b')
+			buf.Push(v as U8)
+		}
+		.U8(v) => {
+			buf.Push(b'B')
+			buf.Push(v)
+		}
+		.I16(v) => {
+			buf.Push(b's')
+			PushI16BE(buf, v)
+		}
+		.U16(v) => {
+			buf.Push(b'u')
+			PushU16BE(buf, v)
+		}
+		.I32(v) => {
+			buf.Push(b'I')
+			PushI32BE(buf, v)
+		}
+		.U32(v) => {
+			buf.Push(b'i')
+			PushU32BE(buf, v)
+		}
+		.I64(v) => {
+			buf.Push(b'l')
+			PushI64BE(buf, v)
+		}
+		.F32(v) => {
+			buf.Push(b'f')
+			PushU32BE(buf, F32ToBits(v))
+		}
+		.F64(v) => {
+			buf.Push(b'd')
+			PushU64BE(buf, F64ToBits(v))
+		}
+		.LongString(s) => {
+			buf.Push(b'S')
+			EncodeLongString(buf, s)
+		}
+		.ByteArray(bs) => {
+			buf.Push(b'x')
+			EncodeLongBytes(buf, bs)
+		}
+		.Decimal(scale, unscaled) => {
+			buf.Push(b'D')
+			buf.Push(scale)
+			PushI32BE(buf, unscaled)
+		}
+		.FieldArray(items) => {
+			buf.Push(b'A')
+			let body: List[U8] = []
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeFieldValueInto(body, items[i], depth + 1)
+				i += 1
+			}
+			PushU32BE(buf, body.Len() as U32)
+			PushBytes(buf, body)
+		}
+		.Timestamp(ts) => {
+			buf.Push(b'T')
+			PushU64BE(buf, ts)
+		}
+		.FieldTable(tbl) => {
+			buf.Push(b'F')
+			try EncodeFieldTableInto(buf, tbl, depth + 1)
+		}
+		.Void => {
+			buf.Push(b'V')
+		}
+	}
+	.Ok(.())
+}
+
+/// Encodes a `FieldTable` (4-byte byte length followed by entries) into `buf`.
+pub fun EncodeFieldTableInto(buf: List[U8], tbl: FieldTable, depth: I64) -> Unit ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
+	}
+	let body: List[U8] = []
+	var i: I64 = 0
+	for i < tbl.entries.Len() {
+		let e = tbl.entries[i]
+		try EncodeShortString(body, e.key)
+		try EncodeFieldValueInto(body, e.value, depth + 1)
+		i += 1
+	}
+	PushU32BE(buf, body.Len() as U32)
+	PushBytes(buf, body)
+	.Ok(.())
+}
+
+fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldValue, I64) ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field value nesting depth exceeded"))
+	}
+	let tagRes = try ReadU8At(buf, offset)
+	let tag = tagRes.0
+	let pos = tagRes.1
+
+	if tag == b't' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.Bool(b.0 != 0 as U8), b.1))
+	}
+	if tag == b'b' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.I8(b.0 as I8), b.1))
+	}
+	if tag == b'B' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.U8(b.0), b.1))
+	}
+	if tag == b's' || tag == b'U' {
+		let v = try ReadI16BEAt(buf, pos)
+		return .Ok(.(FieldValue.I16(v.0), v.1))
+	}
+	if tag == b'u' {
+		let v = try ReadU16BEAt(buf, pos)
+		return .Ok(.(FieldValue.U16(v.0), v.1))
+	}
+	if tag == b'I' {
+		let v = try ReadI32BEAt(buf, pos)
+		return .Ok(.(FieldValue.I32(v.0), v.1))
+	}
+	if tag == b'i' {
+		let v = try ReadU32BEAt(buf, pos)
+		return .Ok(.(FieldValue.U32(v.0), v.1))
+	}
+	if tag == b'l' || tag == b'L' {
+		let v = try ReadI64BEAt(buf, pos)
+		return .Ok(.(FieldValue.I64(v.0), v.1))
+	}
+	if tag == b'f' {
+		let bits = try ReadU32BEAt(buf, pos)
+		return .Ok(.(FieldValue.F32(F32FromBits(bits.0)), bits.1))
+	}
+	if tag == b'd' {
+		let bits = try ReadU64BEAt(buf, pos)
+		return .Ok(.(FieldValue.F64(F64FromBits(bits.0)), bits.1))
+	}
+	if tag == b'S' {
+		let s = try DecodeLongString(buf, pos)
+		return .Ok(.(FieldValue.LongString(s.0), s.1))
+	}
+	if tag == b'x' {
+		let bs = try DecodeLongBytes(buf, pos)
+		return .Ok(.(FieldValue.ByteArray(bs.0), bs.1))
+	}
+	if tag == b'D' {
+		let sc = try ReadU8At(buf, pos)
+		let un = try ReadI32BEAt(buf, sc.1)
+		return .Ok(.(FieldValue.Decimal(sc.0, un.0), un.1))
+	}
+	if tag == b'A' {
+		let lenRes = try ReadU32BEAt(buf, pos)
+		let arrLen = lenRes.0 as I64
+		let start = lenRes.1
+		let end = start + arrLen
+		if arrLen < 0 || end > buf.Len() {
+			return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldArray"))
+		}
+		let items: List[FieldValue] = []
+		var cur = start
+		for cur < end {
+			let itemRes = try DecodeFieldValueAt(buf, cur, depth + 1)
+			items.Push(itemRes.0)
+			cur = itemRes.1
+		}
+		if cur != end {
+			return .Err(AmqpError.Protocol("amqp: FieldArray length mismatch"))
+		}
+		return .Ok(.(FieldValue.FieldArray(items), end))
+	}
+	if tag == b'T' {
+		let ts = try ReadU64BEAt(buf, pos)
+		return .Ok(.(FieldValue.Timestamp(ts.0), ts.1))
+	}
+	if tag == b'F' {
+		let tblRes = try DecodeFieldTableAt(buf, pos, depth + 1)
+		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
+	}
+	if tag == b'V' { return .Ok(.(FieldValue.Void, pos)) }
+	.Err(AmqpError.Protocol("amqp: unsupported FieldValue type tag: " + I64ToString(tag as I64)))
+}
+
+/// Decodes a `FieldTable` starting at `offset` in `buf`.
+pub fun DecodeFieldTableAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldTable, I64) ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
+	}
+	let lenRes = try ReadU32BEAt(buf, offset)
+	let tblLen = lenRes.0 as I64
+	let start = lenRes.1
+	let end = start + tblLen
+	if tblLen < 0 || end > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldTable"))
+	}
+	var tbl = FieldTable.New()
+	var cur = start
+	for cur < end {
+		let keyRes = try DecodeShortString(buf, cur)
+		let valRes = try DecodeFieldValueAt(buf, keyRes.1, depth + 1)
+		tbl.entries.Push(FieldEntry{ key: keyRes.0; value: valRes.0 })
+		cur = valRes.1
+	}
+	if cur != end {
+		return .Err(AmqpError.Protocol("amqp: FieldTable length mismatch"))
+	}
+	.Ok(.(tbl, end))
+}
+
+// --- BasicProperties & Content Header Frame Codec ---
+
+/// AMQP 0-9-1 Basic content properties carried inside `FRAME_HEADER`.
+pub struct BasicProperties {
+	pub contentType: ?String
+	pub contentEncoding: ?String
+	pub headers: ?FieldTable
+	pub deliveryMode: ?U8
+	pub priority: ?U8
+	pub correlationId: ?String
+	pub replyTo: ?String
+	pub expiration: ?String
+	pub messageId: ?String
+	pub timestamp: ?U64
+	pub msgType: ?String
+	pub userId: ?String
+	pub appId: ?String
+	pub clusterId: ?String
+}
+
+def BasicProperties {
+	/// Creates an empty `BasicProperties` with all optional fields unset.
+	pub fun Empty() -> BasicProperties {
+		BasicProperties{
+			contentType: .None
+			contentEncoding: .None
+			headers: .None
+			deliveryMode: .None
+			priority: .None
+			correlationId: .None
+			replyTo: .None
+			expiration: .None
+			messageId: .None
+			timestamp: .None
+			msgType: .None
+			userId: .None
+			appId: .None
+			clusterId: .None
+		}
+	}
+
+	/// Computes the AMQP 0-9-1 16-bit property presence bitmask.
+
+	pub fun Flags(self) -> U16 {
+		var flags: U16 = 0 as U16
+		if let .Some(_) = self.contentType {
+			flags = flags | PROP_CONTENT_TYPE
+		}
+		if let .Some(_) = self.contentEncoding {
+			flags = flags | PROP_CONTENT_ENCODING
+		}
+		if let .Some(_) = self.headers {
+			flags = flags | PROP_HEADERS
+		}
+		if let .Some(_) = self.deliveryMode {
+			flags = flags | PROP_DELIVERY_MODE
+		}
+		if let .Some(_) = self.priority {
+			flags = flags | PROP_PRIORITY
+		}
+		if let .Some(_) = self.correlationId {
+			flags = flags | PROP_CORRELATION_ID
+		}
+		if let .Some(_) = self.replyTo {
+			flags = flags | PROP_REPLY_TO
+		}
+		if let .Some(_) = self.expiration {
+			flags = flags | PROP_EXPIRATION
+		}
+		if let .Some(_) = self.messageId {
+			flags = flags | PROP_MESSAGE_ID
+		}
+		if let .Some(_) = self.timestamp {
+			flags = flags | PROP_TIMESTAMP
+		}
+		if let .Some(_) = self.msgType {
+			flags = flags | PROP_TYPE
+		}
+		if let .Some(_) = self.userId {
+			flags = flags | PROP_USER_ID
+		}
+		if let .Some(_) = self.appId {
+			flags = flags | PROP_APP_ID
+		}
+		if let .Some(_) = self.clusterId {
+			flags = flags | PROP_CLUSTER_ID
+		}
+		flags
+	}
+
+	/// Returns a copy with `contentType` set.
+
+	pub fun WithContentType(self, v: String) -> BasicProperties {
+		var p = self
+		p.contentType = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `contentEncoding` set.
+
+	pub fun WithContentEncoding(self, v: String) -> BasicProperties {
+		var p = self
+		p.contentEncoding = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `headers` set.
+
+	pub fun WithHeaders(self, v: FieldTable) -> BasicProperties {
+		var p = self
+		p.headers = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `deliveryMode` set (`1` = transient, `2` = persistent).
+
+	pub fun WithDeliveryMode(self, v: U8) -> BasicProperties {
+		var p = self
+		p.deliveryMode = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `priority` set (`0..9`).
+
+	pub fun WithPriority(self, v: U8) -> BasicProperties {
+		var p = self
+		p.priority = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `correlationId` set.
+
+	pub fun WithCorrelationId(self, v: String) -> BasicProperties {
+		var p = self
+		p.correlationId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `replyTo` set.
+
+	pub fun WithReplyTo(self, v: String) -> BasicProperties {
+		var p = self
+		p.replyTo = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `expiration` set (milliseconds as ASCII string).
+
+	pub fun WithExpiration(self, v: String) -> BasicProperties {
+		var p = self
+		p.expiration = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `messageId` set.
+
+	pub fun WithMessageId(self, v: String) -> BasicProperties {
+		var p = self
+		p.messageId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `timestamp` set (POSIX seconds).
+
+	pub fun WithTimestamp(self, v: U64) -> BasicProperties {
+		var p = self
+		p.timestamp = .Some(v)
+		p
+	}
+
+	/// Returns a copy with AMQP `type` (`msgType`) set.
+
+	pub fun WithType(self, v: String) -> BasicProperties {
+		var p = self
+		p.msgType = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `userId` set.
+
+	pub fun WithUserId(self, v: String) -> BasicProperties {
+		var p = self
+		p.userId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `appId` set.
+
+	pub fun WithAppId(self, v: String) -> BasicProperties {
+		var p = self
+		p.appId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `clusterId` set.
+
+	pub fun WithClusterId(self, v: String) -> BasicProperties {
+		var p = self
+		p.clusterId = .Some(v)
+		p
+	}
+}
+
+/// Decoded payload of an AMQP 0-9-1 Content Header frame (`FRAME_HEADER`).
+pub struct ContentHeader {
+	pub classId: U16
+	pub weight: U16
+	pub bodySize: U64
+	pub properties: BasicProperties
+}
+
+/// Encodes a Content Header payload for `classId` (typically `60` for Basic), `bodySize`, and `props`.
+pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	PushU16BE(out, classId)
+	PushU16BE(out, 0 as U16)
+	PushU64BE(out, bodySize)
+	let flags = props.Flags()
+	PushU16BE(out, flags)
+	if let .Some(v) = props.contentType {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.contentEncoding {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.headers {
+		try EncodeFieldTableInto(out, v, 0)
+	}
+	if let .Some(v) = props.deliveryMode {
+		out.Push(v)
+	}
+	if let .Some(v) = props.priority {
+		out.Push(v)
+	}
+	if let .Some(v) = props.correlationId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.replyTo {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.expiration {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.messageId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.timestamp {
+		PushU64BE(out, v)
+	}
+	if let .Some(v) = props.msgType {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.userId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.appId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.clusterId {
+		try EncodeShortString(out, v)
+	}
+	.Ok(out)
+}
+
+/// Decodes an AMQP 0-9-1 Content Header frame payload.
+pub fun DecodeContentHeader(payload: List[U8]) -> ContentHeader ! AmqpError {
+	let clsRes = try ReadU16BEAt(payload, 0)
+	let wRes = try ReadU16BEAt(payload, clsRes.1)
+	let szRes = try ReadU64BEAt(payload, wRes.1)
+	let flRes = try ReadU16BEAt(payload, szRes.1)
+	let flags = flRes.0
+	var pos = flRes.1
+
+	// Consume any continuation flag words (bit 0 set) per AMQP 0-9-1 section 4.2.6.1.
+	var curFlags = flags
+	for curFlags & 0x0001 as U16 != 0 as U16 {
+		let nextFl = try ReadU16BEAt(payload, pos)
+		curFlags = nextFl.0
+		pos = nextFl.1
+	}
+
+	var props = BasicProperties.Empty()
+	if flags & PROP_CONTENT_TYPE != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.contentType = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CONTENT_ENCODING != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.contentEncoding = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_HEADERS != 0 as U16 {
+		let r = try DecodeFieldTableAt(payload, pos, 0)
+		props.headers = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_DELIVERY_MODE != 0 as U16 {
+		let r = try ReadU8At(payload, pos)
+		props.deliveryMode = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_PRIORITY != 0 as U16 {
+		let r = try ReadU8At(payload, pos)
+		props.priority = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CORRELATION_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.correlationId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_REPLY_TO != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.replyTo = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_EXPIRATION != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.expiration = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_MESSAGE_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.messageId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_TIMESTAMP != 0 as U16 {
+		let r = try ReadU64BEAt(payload, pos)
+		props.timestamp = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_TYPE != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.msgType = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_USER_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.userId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_APP_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.appId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CLUSTER_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.clusterId = .Some(r.0)
+		pos = r.1
+	}
+
+	.Ok(ContentHeader{
+		classId: clsRes.0
+		weight: wRes.0
+		bodySize: szRes.0
+		properties: props
+	})
+}
