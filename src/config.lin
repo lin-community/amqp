@@ -23,7 +23,8 @@ pub struct AmqpConfig {
 	pub heartbeat: U16
 	pub connectTimeoutMs: I64
 	pub readTimeoutMs: I64
-	pub writeTimeoutMs: I64
+	/// Socket write timeout in ms. `0` inherits `readTimeoutMs` (keeps old struct literals valid).
+	pub writeTimeoutMs: I64 = 0
 	pub locale: String
 	pub product: String
 }
@@ -336,6 +337,7 @@ pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
 						match ParsePositiveInt(v) {
 							.Some(n) => {
 								cfg.readTimeoutMs = n
+								cfg.writeTimeoutMs = n
 							}
 							.None => return .Err(AmqpError.Client("amqp: invalid read_timeout value: " + v))
 						}

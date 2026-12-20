@@ -466,10 +466,19 @@ pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
 	.Ok(.())
 }
 
+/// Decodes a length-prefixed AMQP `short-string` (1-byte length) or `long-string` (4-byte length).
+fun DecodeLengthPrefixedString(buf: List[U8], offset: I64, longForm: Bool) -> struct(String, I64) ! AmqpError {
+	if longForm {
+		let lenRes = try ReadU32BEAt(buf, offset)
+		return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "long-string")
+	}
+	let lenRes = try ReadU8At(buf, offset)
+	DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "short-string")
+}
+
 /// Decodes an AMQP 0-9-1 `short-string` starting at `offset`.
 pub fun DecodeShortString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
-	let lenRes = try ReadU8At(buf, offset)
-	return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "short-string")
+	DecodeLengthPrefixedString(buf, offset, false)
 }
 
 fun DecodeStringBody(buf: List[U8], slen: I64, start: I64, label: String) -> struct(String, I64) ! AmqpError {
@@ -493,8 +502,7 @@ pub fun EncodeLongBytes(buf: List[U8], bs: List[U8]) {
 
 /// Decodes an AMQP 0-9-1 `long-string` starting at `offset`.
 pub fun DecodeLongString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
-	let lenRes = try ReadU32BEAt(buf, offset)
-	return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "long-string")
+	DecodeLengthPrefixedString(buf, offset, true)
 }
 
 /// Decodes an AMQP 0-9-1 `long-string` into raw bytes starting at `offset`.

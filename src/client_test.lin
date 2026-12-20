@@ -174,7 +174,6 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	}
 
 	let f3 = match MockReadFrame(stream, buf) {
-
 		.Some(f) => f
 		.None => return
 	}
@@ -446,7 +445,6 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	}
 
 	let ch = match conn.OpenChannel() {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("OpenChannel failed: " + e.ToString())
@@ -545,7 +543,6 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	}
 
 	let d1 = match ch.NextDelivery() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("NextDelivery 1 failed: " + e.ToString())
@@ -618,7 +615,6 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	}
 
 	let conn = match AmqpConn.ConnectUrl(url) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("ConnectUrl failed: " + e.ToString())
@@ -641,7 +637,6 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	}
 
 	let ch = match conn.OpenChannel() {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("OpenChannel failed: " + e.ToString())
@@ -797,7 +792,6 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	}
 
 	let ctag = match ch.BasicConsume(queueName, "", false, false, false, FieldTable.New()) {
-
 		.Ok(tag) => tag
 		.Err(e) => {
 			t.Fail("BasicConsume failed: " + e.ToString())
@@ -808,7 +802,6 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	t.Assert(ctag != "", "expected broker-assigned consumer tag")
 
 	let d1 = match ch.NextDelivery() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			t.Fail("NextDelivery 1 failed: " + e.ToString())
@@ -1062,6 +1055,127 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 		.None => {}
 		.Some(_) => t.Fail("confirms should drain in FIFO order")
 	}
+}
+
+@Test
+fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			MockServeBroker(var st, "guest", "secret", 131072 as U32, "")
+		}
+		0
+	}
+	let url = "amqp://guest:secret@127.0.0.1:" + I64ToString(port) + "/%2F"
+	let conn = match AmqpConn.ConnectUrl(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectUrl failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	let ch = match conn.OpenChannel() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("OpenChannel failed: " + e.ToString())
+			_ = conn.Close()
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	match ch.QueueDeclare("big.q", false, false, true, false, FieldTable.New()) {
+		.Ok(qi) => t.Equal(qi.name, "big.q")
+		.Err(e) => t.Fail("QueueDeclare failed: " + e.ToString())
+	}
+
+	// > 1 MiB payload exercises multi-frame send + multi-frame receive.
+	let largeSize: I64 = 1200000
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < largeSize {
+		payload.Push((i * 31 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithMessageId("big-1")
+	if let .Err(e) = ch.Publish("big.ex", "big.key", false, false, props, payload) {
+		t.Fail("Publish >1MB failed: " + e.ToString())
+	}
+	match ch.BasicGet("big.q", false) {
+		.Ok(.Some(d)) => {
+			t.Equal(d.body.Len(), largeSize)
+			t.Assert(BytesEqual(d.body, payload), ">1MB payload round-trip mismatch")
+			match d.properties.messageId {
+				.Some(mid) => t.Equal(mid, "big-1")
+				.None => t.Fail("missing messageId on >1MB message")
+			}
+			if let .Err(e) = ch.Ack(d.deliveryTag, false) {
+				t.Fail("Ack failed: " + e.ToString())
+			}
+		}
+		.Ok(.None) => t.Fail("expected >1MB message from BasicGet")
+		.Err(e) => t.Fail("BasicGet >1MB failed: " + e.ToString())
+	}
+	_ = ch.Close()
+	_ = conn.Close()
+	_ = srvTask.Join()
+	listener.Close()
+}
+
+@Bench
+fun BenchAmqpLargeMessageEncodeDecode1MB(b: ^testing.Bench) {
+	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+	let body: List[U8] = []
+	var i: I64 = 0
+	for i < 1048576 {
+		body.Push((i * 13 + 5 & 255) as U8)
+		i += 1
+	}
+	b.SetBytes(body.Len())
+	b.Iter(() => {
+		match EncodePublishBytes(1 as U16, "exchange", "routing.key", false, false, props, body, 131072 as U32) {
+			.Ok(wire) => {
+				var frames: List[Frame] = []
+				var pos: I64 = 0
+				var decodedOk = true
+				for pos < wire.Len() {
+					match DecodeFrame(wire, pos) {
+						.Ok(.Some(pair)) => {
+							frames.Push(pair.0)
+							pos = pair.1
+						}
+						_ => {
+							decodedOk = false
+							break
+						}
+					}
+				}
+				if decodedOk {
+					let bodyFrames: List[Frame] = []
+					for f in frames {
+						if f.frameType == .Body {
+							bodyFrames.Push(f)
+						}
+					}
+					match ReassembleBodyFrames(bodyFrames, body.Len() as U64) {
+						.Ok(out) => b.Keep(out.Len())
+						.Err(_) => {}
+					}
+				}
+			}
+			.Err(_) => {}
+		}
+	})
 }
 
 @Bench

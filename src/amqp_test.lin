@@ -189,7 +189,6 @@ fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
 	t.Assert(!tbl.Has("temp_key"), "temp_key must be removed")
 
 	let encoded = match tbl.Encode() {
-
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail("FieldTable.Encode failed: " + e.ToString())
@@ -198,7 +197,6 @@ fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
 	}
 
 	let decoded = match FieldTable.Decode(encoded, 0) {
-
 		.Ok(pair) => {
 			t.Equal(pair.1, encoded.Len())
 			pair.0
@@ -332,7 +330,6 @@ fun TestBasicPropertiesFlagsAndRoundTrip(t: ^testing.Test) {
 	t.Assert(fullProps.Flags() == expectedFlags, "all 14 property flags must equal 0xFFFC")
 
 	let fullWire = match EncodeContentHeader(CLASS_BASIC, 204800 as U64, fullProps) {
-
 		.Ok(bs) => bs
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -455,6 +452,7 @@ fun TestParseAmqpUrl(t: ^testing.Test) {
 			t.Assert(c.frameMax == 65536 as U32, "frameMax mismatch")
 			t.Equal(c.connectTimeoutMs, 3000)
 			t.Equal(c.readTimeoutMs, 5000)
+			t.Equal(c.writeTimeoutMs, 5000)
 		}
 		.Err(e) => t.Fail(e.ToString())
 	}
@@ -787,5 +785,35 @@ fun TestAllMethodCodecsRoundTrip(t: ^testing.Test) {
 	match RoundTripMethod(t, .ConfirmSelectOk) {
 		.Some(.ConfirmSelectOk) => {}
 		_ => t.Fail("ConfirmSelectOk")
+	}
+}
+
+@Test
+fun TestAmqpConfigWriteTimeoutDefaultAndUrlSync(t: ^testing.Test) {
+	// Old-style struct literal omitting writeTimeoutMs must still compile; 0 means inherit readTimeoutMs.
+	let cfg = AmqpConfig{
+		host: "broker.local"
+		port: 5672
+		user: "u"
+		password: "p"
+		vhost: "/"
+		channelMax: 2047 as U16
+		frameMax: 131072 as U32
+		heartbeat: 60 as U16
+		connectTimeoutMs: 10000
+		readTimeoutMs: 4500
+		locale: "en_US"
+		product: "lin-amqp"
+	}
+	t.Equal(cfg.writeTimeoutMs, 0)
+	t.Equal(cfg.readTimeoutMs, 4500)
+	t.Assert(cfg.WithWriteTimeoutMs(1234).writeTimeoutMs == 1234, "WithWriteTimeoutMs should override")
+
+	match ParseAmqpUrl("amqp://guest:secret@127.0.0.1/%2F?read_timeout=7500") {
+		.Ok(parsed) => {
+			t.Equal(parsed.readTimeoutMs, 7500)
+			t.Equal(parsed.writeTimeoutMs, 7500)
+		}
+		.Err(e) => t.Fail(e.ToString())
 	}
 }
