@@ -128,6 +128,143 @@ fun TestMultiFrameBodySplittingAndReassembly(t: ^testing.Test) {
 }
 
 @Test
+fun TestFrameSizeBoundsAndChunkedDecode(t: ^testing.Test) {
+	// Effective frame-max normalization: 0 -> default, below min raised, above hard cap clamped.
+	t.Equal(EffectiveFrameMax(0 as U32), DEFAULT_FRAME_MAX as I64)
+	t.Equal(EffectiveFrameMax(1024 as U32), MIN_FRAME_MAX as I64)
+	t.Equal(EffectiveFrameMax(0xFFFFFFFF as U32), MAX_FRAME_MAX as I64)
+
+	// Build a Body frame whose wire size is exactly DEFAULT_FRAME_MAX (payload = limit - 8).
+	let maxPayload = DEFAULT_FRAME_MAX as I64 - FRAME_OVERHEAD
+	let atLimit: List[U8] = []
+	PushFrameHeader(atLimit, .Body, 7 as U16, maxPayload)
+	t.Equal(atLimit.Len(), 7)
+	var i: I64 = 0
+	for i < maxPayload {
+		atLimit.Push((i * 31 + 9 & 0xFF) as U8)
+		i += 1
+	}
+	atLimit.Push(FRAME_END)
+	t.Equal(atLimit.Len(), DEFAULT_FRAME_MAX as I64)
+
+	// Chunked/partial buffers return .Ok(.None) until all at-limit bytes are present.
+	match DecodeFrame(SliceBytes(atLimit, 0, 6), 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("partial 6-byte header must return None")
+	}
+	match DecodeFrame(atLimit, 0) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.1, DEFAULT_FRAME_MAX as I64)
+			t.Equal(pair.0.payload.Len(), maxPayload)
+			t.Assert(pair.0.channel == 7 as U16, "at-limit frame channel mismatch")
+		}
+		_ => t.Fail("frame exactly at default frame-max must decode")
+	}
+	match DecodeFrame(SliceBytes(atLimit, 0, atLimit.Len() - 1), 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("frame missing final 0xCE must return None")
+	}
+
+	// Limit+1 declared size must be rejected from the 7-byte header alone (before reading payload).
+	let overLimitHeader: List[U8] = []
+	PushFrameHeader(overLimitHeader, .Body, 7 as U16, maxPayload + 1)
+	t.Equal(overLimitHeader.Len(), 7)
+	match DecodeFrame(overLimitHeader, 0) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "limit+1 frame must be a Protocol error")
+		.Ok(_) => t.Fail("limit+1 frame header must be rejected immediately")
+	}
+	match DecodeFrameWithMax(atLimit, 0, DEFAULT_FRAME_MAX - 1 as U32) {
+		.Err(_) => {}
+		.Ok(_) => t.Fail("frame exceeding explicit frameMax must be rejected")
+	}
+
+	// Malicious U32-max declared length must fail fast under default and huge caller limits.
+	let malicious: List[U8] = []
+	PushFrameHeader(malicious, .Method, 0 as U16, 4294967295 as I64)
+	match DecodeFrame(malicious, 0) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "U32-max frame must be a Protocol error")
+		.Ok(_) => t.Fail("U32-max declared frame must be rejected before allocation")
+	}
+	match DecodeFrameWithMax(malicious, 0, 0xFFFFFFFF as U32) {
+		.Err(_) => {}
+		.Ok(_) => t.Fail("U32-max declared frame must be rejected even with huge frameMax")
+	}
+
+	// Encoder boundary: payload = limit - 8 succeeds, one extra byte fails.
+	let atLimitFrame = Frame{
+		frameType: .Body
+		channel: 7 as U16
+		payload: SliceBytes(atLimit, 7, atLimit.Len() - 1)
+	}
+	match EncodeFrameWithMax(atLimitFrame, DEFAULT_FRAME_MAX) {
+		.Ok(wire) => t.Equal(wire.Len(), DEFAULT_FRAME_MAX as I64)
+		.Err(e) => t.Fail("at-limit frame encode should succeed: " + e.ToString())
+	}
+	let overPayload = SliceBytes(atLimit, 7, atLimit.Len() - 1)
+	overPayload.Push(0 as U8)
+	let overFrame = Frame{ frameType: .Body; channel: 7 as U16; payload: overPayload }
+	match EncodeFrameWithMax(overFrame, DEFAULT_FRAME_MAX) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "oversized encode must be a Protocol error")
+		.Ok(_) => t.Fail("limit+1 payload encode must be rejected")
+	}
+
+	// Minimum frame-max boundary: chunked body splitting/array of frames respects 4096 bytes.
+	let minPayload = MIN_FRAME_MAX as I64 - FRAME_OVERHEAD
+	let bodyLen = minPayload * 2 + 1
+	let body: List[U8] = []
+	var bi: I64 = 0
+	for bi < bodyLen {
+		body.Push((bi * 13 + 3 & 0xFF) as U8)
+		bi += 1
+	}
+	let split = SplitBodyFrames(4 as U16, body, MIN_FRAME_MAX)
+	t.Equal(split.Len(), 3)
+	t.Equal(split[0].payload.Len(), minPayload)
+	t.Equal(split[1].payload.Len(), minPayload)
+	t.Equal(split[2].payload.Len(), 1)
+
+	let encodedChunks: List[U8] = []
+	EncodeBodyFramesInto(encodedChunks, 4 as U16, body, MIN_FRAME_MAX)
+	var decodedFrames: List[Frame] = []
+	var pos: I64 = 0
+	var decodeFailed = false
+	for pos < encodedChunks.Len() {
+		match DecodeFrameWithMax(encodedChunks, pos, MIN_FRAME_MAX) {
+			.Ok(.Some(pair)) => {
+				t.Assert(pair.0.payload.Len() + FRAME_OVERHEAD <= MIN_FRAME_MAX as I64, "chunk exceeds frame-max")
+				decodedFrames.Push(pair.0)
+				pos = pair.1
+			}
+			_ => {
+				decodeFailed = true
+				break
+			}
+		}
+	}
+	t.Assert(!decodeFailed, "chunked body frame decode failed")
+	t.Equal(decodedFrames.Len(), 3)
+	match ReassembleBodyFrames(decodedFrames, bodyLen as U64) {
+		.Ok(rebuilt) => t.Assert(BytesEqual(rebuilt, body), "chunked body reassembly mismatch")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Publish header frame exceeding frameMax must be rejected before sending.
+	let bigSb = StringBuilder.New()
+	var hi: I64 = 0
+	for hi < 5000 {
+		bigSb.AppendByte(b'x')
+		hi += 1
+	}
+	var bigHeaders = FieldTable.New()
+	bigHeaders.Set("x-big", .LongString(bigSb.Build()))
+	let bigProps = BasicProperties.Empty().WithHeaders(bigHeaders)
+	match EncodePublishBytes(1 as U16, "ex", "rk", false, false, bigProps, StringToBytes("ok"), MIN_FRAME_MAX) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "oversized header frame must be a Protocol error")
+		.Ok(_) => t.Fail("oversized content header frame must be rejected")
+	}
+}
+
+@Test
 fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
 	// ShortString max length guard (>255 must error).
 	let tooLongSb = StringBuilder.New()
@@ -479,6 +616,9 @@ fun TestParseAmqpUrl(t: ^testing.Test) {
 	}
 	if let .Ok(_) = ParseAmqpUrl("amqp://localhost/?frame_max=1024") {
 		t.Fail("frame_max < 4096 should fail")
+	}
+	if let .Ok(_) = ParseAmqpUrl("amqp://localhost/?frame_max=16777217") {
+		t.Fail("frame_max above MAX_FRAME_MAX should fail")
 	}
 }
 

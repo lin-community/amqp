@@ -607,6 +607,46 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 // --- Optional Live RabbitMQ Docker Integration Test (guarded by LIN_AMQP_TEST_URL) ---
 
 @Test
+fun TestInboundRejectsFrameExceedingNegotiatedFrameMax(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			let hdr: List[U8] = []
+			if MockReadExact(st, hdr, 8) {
+				if ValidateProtocolHeader(hdr) {
+					// Declare a 5000-byte payload (5008-byte frame), exceeding negotiated frame_max=4096.
+					let oversized: List[U8] = []
+					PushFrameHeader(oversized, .Method, 0 as U16, 5000)
+					_ = SendAllBytes(st, oversized)
+				}
+			}
+			st.Close()
+		}
+		0
+	}
+	let url = "amqp://guest:guest@127.0.0.1:" + I64ToString(port) + "/%2F?frame_max=4096"
+	match AmqpConn.ConnectUrl(url) {
+		.Ok(c) => {
+			_ = c.Close()
+			t.Fail("expected inbound frame exceeding negotiated frame-max to be rejected")
+		}
+		.Err(err) => {
+			t.Assert(err.kind == .Protocol, "expected Protocol error for oversized inbound frame")
+		}
+	}
+	_ = srvTask.Join()
+	listener.Close()
+}
+
+@Test
 fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	let url = os.Env("LIN_AMQP_TEST_URL")
 	if url == "" {
