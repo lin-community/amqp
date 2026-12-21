@@ -1522,12 +1522,19 @@ def AmqpChannel {
 			ReleaseChannelId(conn, chId)
 			return .Ok(.())
 		}
-		try SendMethodRaw(conn, chId, .ChannelClose(ChannelCloseArgs{
+		match SendMethodRaw(conn, chId, .ChannelClose(ChannelCloseArgs{
 			replyCode: replyCode
 			replyText: replyText
 			classId: 0 as U16
 			methodId: 0 as U16
-		}))
+		})) {
+			.Ok(_) => {}
+			.Err(e) => {
+				(*self.state).closed = true
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
 		for {
 			let f = match ReadNextFrameForChannel(conn, chId) {
 				.Ok(frame) => frame

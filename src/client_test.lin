@@ -1095,6 +1095,67 @@ fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
 	ForceCloseConn(st)
 }
 
+@Test
+fun TestCloseWithReplySendFailureReleasesChannelId(t: ^testing.Test) {
+	let pair = match TestLoopbackPair() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let st = TestConnState(pair.0)
+	var srv = pair.1
+	defer {
+		srv.Close()
+	}
+
+	// Closing the underlying stream while leaving conn.closed false forces
+	// SendMethodRaw to fail inside CloseWithReply.
+	(*st).stream.Close()
+	ReserveChannelId(st, 7 as U16)
+	let emptyDeliv: List[Delivery] = []
+	let emptyRet: List[ReturnedMessage] = []
+	let emptyConf: List[PublisherConfirm] = []
+	let chState = box AmqpChannelState{
+		channelId: 7 as U16
+		closed: false
+		confirmMode: false
+		nextPublishSeqNo: 0 as U64
+		deliveries: emptyDeliv
+		deliveryHead: 0
+		returns: emptyRet
+		confirms: emptyConf
+		confirmHead: 0
+	}
+	let ch = AmqpChannel{ conn: st; state: chState }
+
+	match ch.CloseWithReply(200 as U16, "Normal shutdown") {
+		.Ok(_) => t.Fail("CloseWithReply must fail when the Channel.Close send fails")
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "send failure must be a Client error")
+			t.Assert(e.replyText.Contains("tcp send failed"), "send failure error must mention tcp send failure")
+		}
+	}
+	t.Assert((*chState).closed, "channel state must be marked closed after CloseWithReply send failure")
+	t.Assert(ch.IsClosed(), "channel must report closed after CloseWithReply send failure")
+	t.Assert(!(*st).channels.Has(7), "channel id must be released after CloseWithReply send failure")
+
+	// A subsequent close must be an idempotent success and must not disturb the released id.
+	match ch.CloseWithReply(200 as U16, "Normal shutdown") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("second CloseWithReply on closed channel must succeed: " + e.ToString())
+	}
+	t.Assert(!(*st).channels.Has(7), "channel id must stay released after repeated close")
+
+	// The released id must be reallocatable without leaking the reservation.
+	(*st).nextChannelId = 7 as U16
+	match AllocateChannelId(st) {
+		.Ok(v) => t.Equal(v, 7 as U16)
+		.Err(e) => t.Fail("released channel id must be allocatable again: " + e.ToString())
+	}
+}
+
 @When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
