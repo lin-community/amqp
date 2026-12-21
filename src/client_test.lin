@@ -45,6 +45,7 @@ fun TestLoopbackPair() -> struct(net.TcpStream, net.TcpStream) ! String {
 fun TestConnState(stream: net.TcpStream) -> ^AmqpConnState {
 	let emptyBuf: List[U8] = []
 	let emptyQueues: List[ChannelFrameQueue] = []
+	let emptyChannels: Set[I64] = []
 	box AmqpConnState{
 		stream: stream
 		readBuf: emptyBuf
@@ -57,6 +58,8 @@ fun TestConnState(stream: net.TcpStream) -> ^AmqpConnState {
 		serverProperties: FieldTable.New()
 		closed: false
 		closeError: .None
+		channels: emptyChannels
+		lock: NewConnLock()
 		pendingQueues: emptyQueues
 	}
 }
@@ -986,6 +989,211 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		.Ok(_) => t.Fail("SendAllBytes on closed stream must fail")
 		.Err(e) => t.Assert(e.kind == .Client, "closed stream send must be a Client error")
 	}
+}
+
+@Test
+fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
+	let pair = match TestLoopbackPair() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let st = TestConnState(pair.0)
+	var srv = pair.1
+	srv.Close()
+
+	// Near-65535 wrap must skip 0 (connection control channel) and go straight to 1.
+	(*st).nextChannelId = 65535 as U16
+	let id1 = match AllocateChannelId(st) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("allocate 65535 failed: " + e.ToString())
+			ForceCloseConn(st)
+			return
+		}
+	}
+	t.Equal(id1, 65535 as U16)
+	t.Equal((*st).nextChannelId, 1 as U16)
+
+	let id2 = match AllocateChannelId(st) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("allocate wrapped id failed: " + e.ToString())
+			ForceCloseConn(st)
+			return
+		}
+	}
+	t.Equal(id2, 1 as U16)
+	t.Assert(id2 != 0 as U16, "wrapped channel id must never be 0")
+	t.Equal((*st).nextChannelId, 2 as U16)
+
+	// Occupied 65535 and 1 must be skipped across the wrap boundary.
+	ReleaseChannelId(st, 65535 as U16)
+	ReleaseChannelId(st, 1 as U16)
+	ReleaseChannelId(st, 2 as U16)
+	(*st).nextChannelId = 65535 as U16
+	ReserveChannelId(st, 65535 as U16)
+	ReserveChannelId(st, 1 as U16)
+	let id3 = match AllocateChannelId(st) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("allocate collision-skip id failed: " + e.ToString())
+			ForceCloseConn(st)
+			return
+		}
+	}
+	t.Equal(id3, 2 as U16)
+	t.Equal((*st).nextChannelId, 3 as U16)
+
+	// Occupied collision within a small channel_max range must skip to the next free id.
+	let fresh: Set[I64] = []
+	(*st).channels = fresh
+	(*st).channelMax = 4 as U16
+	(*st).nextChannelId = 1 as U16
+	ReserveChannelId(st, 1 as U16)
+	ReserveChannelId(st, 2 as U16)
+	let id4 = match AllocateChannelId(st) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("allocate channel_max collision failed: " + e.ToString())
+			ForceCloseConn(st)
+			return
+		}
+	}
+	t.Equal(id4, 3 as U16)
+
+	// Exhausting a small channel_max range returns a clear client error.
+	ReserveChannelId(st, 3 as U16)
+	ReserveChannelId(st, 4 as U16)
+	match AllocateChannelId(st) {
+		.Ok(v) => t.Fail("expected exhaustion error, got channel id " + I64ToString(v as I64))
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "exhaustion error must be a Client error")
+			t.Assert(e.replyText.Contains("no free channel id"), "exhaustion error must explain missing free channel id")
+		}
+	}
+
+	// Exhausting the full 1..65535 space (channel_max = 0 means 65535) also fails clearly.
+	let fresh2: Set[I64] = []
+	(*st).channels = fresh2
+	(*st).channelMax = 0 as U16
+	(*st).nextChannelId = 1 as U16
+	var cid: I64 = 1
+	for cid < 65536 {
+		(*st).channels.Add(cid)
+		cid += 1
+	}
+	match AllocateChannelId(st) {
+		.Ok(v) => t.Fail("expected full-range exhaustion error, got channel id " + I64ToString(v as I64))
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "full-range exhaustion error must be a Client error")
+			t.Assert(e.replyText.Contains("no free channel id"), "full-range exhaustion error must explain missing free channel id")
+		}
+	}
+	ForceCloseConn(st)
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			MockServeBroker(var st, "guest", "secret", 4096 as U32, "")
+		}
+		0
+	}
+
+	let conn = match AmqpConn.Connect(AmqpConfig.New("127.0.0.1", port, "guest", "secret", "/")) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Connect failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+
+	let numTasks: I64 = 4
+	let opsPerTask: I64 = 30
+	let tasks: List[Task[U16]] = []
+	var ti: I64 = 0
+	for ti < numTasks {
+		let idx = ti
+		let sharedConn = conn
+		tasks.Push(spawn {
+			let c = sharedConn
+			let ch = match c.OpenChannel() {
+				.Ok(v) => v
+				.Err(_) => return 0 as U16
+			}
+			let chId = ch.ChannelId()
+			if chId == 0 as U16 {
+				_ = ch.Close()
+				return 0 as U16
+			}
+			var ok = true
+			var oi: I64 = 0
+			for oi < opsPerTask {
+				let suffix = I64ToString(idx) + "-" + I64ToString(oi)
+				if let .Err(_) = ch.ExchangeDeclare("ex.concurrent." + suffix, "direct", false, true, false, false, FieldTable.New()) {
+					ok = false
+					break
+				}
+				match ch.QueueDeclare("q.concurrent." + suffix, false, false, true, false, FieldTable.New()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				if let .Err(_) = ch.PublishAsync("ex.concurrent." + suffix, "rk." + suffix, false, false, BasicProperties.Empty(), StringToBytes("msg-" + suffix)) {
+					ok = false
+					break
+				}
+				if !ok { break }
+				oi += 1
+			}
+			if !ok {
+				_ = ch.Close()
+				return 0 as U16
+			}
+			match ch.Close() {
+				.Ok(_) => chId
+				.Err(_) => 0 as U16
+			}
+		})
+		ti += 1
+	}
+
+	let seen: Set[I64] = []
+	var allOk = true
+	for task in tasks {
+		let id = task.Join()
+		if id == 0 as U16 || seen.Has(id as I64) {
+			allOk = false
+		} else {
+			seen.Add(id as I64)
+		}
+	}
+	t.Assert(allOk, "all concurrent multi-channel tasks must succeed with unique non-zero channel ids")
+	t.Equal(seen.Len(), numTasks)
+
+	if let .Err(e) = conn.Close() {
+		t.Fail("connection Close failed: " + e.ToString())
+	}
+	_ = srvTask.Join()
+	listener.Close()
 }
 
 @Test

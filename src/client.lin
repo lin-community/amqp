@@ -61,6 +61,12 @@ pub struct PublisherConfirm {
 	pub multiple: Bool
 }
 
+@When(BuildTarget.HAS_THREADS)
+type ConnLock = Channel[Bool]
+
+@When(!BuildTarget.HAS_THREADS)
+type ConnLock = Bool
+
 struct ChannelFrameQueue {
 	channelId: U16
 	frames: List[Frame]
@@ -79,6 +85,8 @@ struct AmqpConnState {
 	serverProperties: FieldTable
 	closed: Bool
 	closeError: ?AmqpError
+	channels: Set[I64]
+	lock: ConnLock
 	pendingQueues: List[ChannelFrameQueue]
 }
 
@@ -96,6 +104,43 @@ struct AmqpChannelState {
 
 const READ_BUF_COMPACT_THRESHOLD: I64 = 65536
 const QUEUE_COMPACT_THRESHOLD: I64 = 64
+const MAX_CHANNEL_ID: I64 = 65535
+
+// ISSUE-037 workaround: use a per-connection `Channel[Bool]` semaphore (seeded with one token)
+// instead of atomic spinlocks so `--race` recognizes synchronization on shared connection state.
+@When(BuildTarget.HAS_THREADS)
+fun NewConnLock() -> ConnLock {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	sem
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun NewConnLock() -> ConnLock {
+	false
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun LockConn(conn: ^AmqpConnState) {
+	let sem = (*conn).lock
+	_ = <-sem
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun UnlockConn(conn: ^AmqpConnState) {
+	let sem = (*conn).lock
+	_ = sem.TrySend(true)
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun LockConn(conn: ^AmqpConnState) {
+	_ = conn
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun UnlockConn(conn: ^AmqpConnState) {
+	_ = conn
+}
 
 /// A RabbitMQ publisher confirmation (`Basic.Ack` or `Basic.Nack` from broker).
 
@@ -234,6 +279,57 @@ fun ForceCloseConn(conn: ^AmqpConnState) {
 		(*conn).closed = true
 		(*conn).stream.Close()
 	}
+}
+
+fun IsChannelIdOccupied(conn: ^AmqpConnState, channelId: U16) -> Bool {
+	(*conn).channels.Has(channelId as I64)
+}
+
+fun ReserveChannelId(conn: ^AmqpConnState, channelId: U16) {
+	if channelId != 0 as U16 {
+		(*conn).channels.Add(channelId as I64)
+	}
+}
+
+fun ReleaseChannelId(conn: ^AmqpConnState, channelId: U16) {
+	if channelId != 0 as U16 {
+		_ = (*conn).channels.Delete(channelId as I64)
+	}
+}
+
+/// Allocates a free non-zero channel id within `1..channelMax` (or `1..65535` when
+/// `channelMax == 0`), wrapping past `65535` directly to `1` and skipping both `0`
+/// (reserved for connection control frames) and already-occupied channel ids.
+fun AllocateChannelId(conn: ^AmqpConnState) -> U16 ! AmqpError {
+	let limit: I64 = if (*conn).channelMax == 0 as U16 { MAX_CHANNEL_ID } else { (*conn).channelMax as I64 }
+	let rawNext = (*conn).nextChannelId
+	var start: I64 = if rawNext == 0 as U16 { 1 } else { rawNext as I64 }
+	if start > limit {
+		start = 1
+	}
+	var offset: I64 = 0
+	for offset < limit {
+		var candidate: I64 = start + offset
+		if candidate > limit {
+			candidate = candidate - limit
+		}
+		let cid = candidate as U16
+		if cid != 0 as U16 && !IsChannelIdOccupied(conn, cid) {
+			ReserveChannelId(conn, cid)
+			let nextId = candidate + 1
+			if nextId > limit {
+				(*conn).nextChannelId = 1 as U16
+			} else {
+				(*conn).nextChannelId = nextId as U16
+			}
+			return .Ok(cid)
+		}
+		offset += 1
+	}
+	if limit < MAX_CHANNEL_ID {
+		return .Err(AmqpError.Client("amqp: channel_max limit exceeded: no free channel id available"))
+	}
+	.Err(AmqpError.Client("amqp: no free channel id available: all 65535 channel ids are occupied"))
 }
 
 fun ReadNextFrameForChannel(conn: ^AmqpConnState, targetChannel: U16) -> Frame ! AmqpError {
@@ -418,6 +514,7 @@ def AmqpConn {
 		_ = stream.SetNoDelay(true)
 		let emptyBuf: List[U8] = []
 		let emptyQueues: List[ChannelFrameQueue] = []
+		let emptyChannels: Set[I64] = []
 		let st = box AmqpConnState{
 			stream: stream
 			readBuf: emptyBuf
@@ -430,6 +527,8 @@ def AmqpConn {
 			serverProperties: FieldTable.New()
 			closed: false
 			closeError: .None
+			channels: emptyChannels
+			lock: NewConnLock()
 			pendingQueues: emptyQueues
 		}
 
@@ -592,28 +691,48 @@ def AmqpConn {
 
 	pub fun OpenChannel(self) -> AmqpChannel ! AmqpError {
 		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		if (*conn).closed {
 			return .Err(AmqpError.Client("amqp: cannot open channel on closed connection"))
 		}
-		let chId = (*conn).nextChannelId
-		if (*conn).channelMax != 0 as U16 && chId > (*conn).channelMax {
-			return .Err(AmqpError.Client("amqp: channel_max limit exceeded"))
-		}
-		(*conn).nextChannelId = (chId as U32 + 1 as U32) as U16
+		let chId = try AllocateChannelId(conn)
 
-		try SendMethodRaw(conn, chId, .ChannelOpen(ChannelOpenArgs{ reserved1: "" }))
-		let f = try ReadNextFrameForChannel(conn, chId)
+		if let .Err(e) = SendMethodRaw(conn, chId, .ChannelOpen(ChannelOpenArgs{ reserved1: "" })) {
+			ReleaseChannelId(conn, chId)
+			return .Err(e)
+		}
+		let f = match ReadNextFrameForChannel(conn, chId) {
+			.Ok(frame) => frame
+			.Err(e) => {
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
 		if f.frameType != .Method {
+			ReleaseChannelId(conn, chId)
 			return .Err(AmqpError.Protocol("amqp: expected Channel.OpenOk method frame"))
 		}
-		let m = try DecodeMethod(f.payload)
+		let m = match DecodeMethod(f.payload) {
+			.Ok(method) => method
+			.Err(e) => {
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
 		match m {
 			.ChannelOpenOk(_) => {}
 			.ChannelClose(c) => {
 				_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+				ReleaseChannelId(conn, chId)
 				return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
 			}
-			_ => return .Err(AmqpError.Protocol("amqp: unexpected response to Channel.Open"))
+			_ => {
+				ReleaseChannelId(conn, chId)
+				return .Err(AmqpError.Protocol("amqp: unexpected response to Channel.Open"))
+			}
 		}
 
 		let emptyDeliv: List[Delivery] = []
@@ -637,6 +756,10 @@ def AmqpConn {
 
 	pub fun SendHeartbeat(self) -> Unit ! AmqpError {
 		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		if (*conn).closed {
 			return .Err(AmqpError.Client("amqp: connection is closed"))
 		}
@@ -653,6 +776,10 @@ def AmqpConn {
 
 	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
 		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		if (*conn).closed { return .Ok(.()) }
 		let closeReq = AmqpMethod.ConnectionClose(ConnectionCloseArgs{
 			replyCode: replyCode
@@ -698,31 +825,56 @@ def AmqpConn {
 	/// Returns `true` if this connection has been closed.
 
 	pub fun IsClosed(self) -> Bool {
-		(*self.state).closed
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).closed
 	}
 
 	/// Returns the negotiated maximum channel count (`channel-max`).
 
 	pub fun ChannelMax(self) -> U16 {
-		(*self.state).channelMax
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).channelMax
 	}
 
 	/// Returns the negotiated maximum frame size in bytes (`frame-max`).
 
 	pub fun FrameMax(self) -> U32 {
-		(*self.state).frameMax
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).frameMax
 	}
 
 	/// Returns the negotiated heartbeat interval in seconds.
 
 	pub fun Heartbeat(self) -> U16 {
-		(*self.state).heartbeat
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).heartbeat
 	}
 
 	/// Returns the `server-properties` table advertised in `Connection.Start`.
 
 	pub fun ServerProperties(self) -> FieldTable {
-		(*self.state).serverProperties
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).serverProperties
 	}
 }
 
@@ -768,6 +920,7 @@ fun HandleAsyncChannelMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState, method
 		.ChannelClose(c) => {
 			_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
 			(*ch).closed = true
+			ReleaseChannelId(conn, chId)
 			return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
 		}
 		_ => .Ok(false)
@@ -885,24 +1038,44 @@ def AmqpChannel {
 	/// Returns this channel's AMQP channel number (`>= 1`).
 
 	pub fun ChannelId(self) -> U16 {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		(*self.state).channelId
 	}
 
 	/// Returns `true` if this channel or its parent connection is closed.
 
 	pub fun IsClosed(self) -> Bool {
-		(*self.state).closed || (*self.conn).closed
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*self.state).closed || (*conn).closed
 	}
 
 	/// Returns `true` if RabbitMQ publisher confirm mode has been enabled via `ConfirmSelect`.
 
 	pub fun IsConfirmMode(self) -> Bool {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		(*self.state).confirmMode
 	}
 
 	/// Declares an exchange (`Exchange.Declare` / `Exchange.DeclareOk`).
 
 	pub fun ExchangeDeclare(self, name: String, kind: String, durable: Bool, autoDelete: Bool, isInternal: Bool, passive: Bool, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDeclare(ExchangeDeclareArgs{
 			exchange: name
@@ -924,6 +1097,11 @@ def AmqpChannel {
 	/// Deletes an exchange (`Exchange.Delete` / `Exchange.DeleteOk`).
 
 	pub fun ExchangeDelete(self, name: String, ifUnused: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDelete(ExchangeDeleteArgs{ exchange: name; ifUnused: ifUnused; noWait: false }))
 		let reply = try ReadSyncMethod(self.conn, self.state)
@@ -936,6 +1114,11 @@ def AmqpChannel {
 	/// Declares a queue (`Queue.Declare` / `Queue.DeclareOk`) and returns its `QueueInfo`.
 
 	pub fun QueueDeclare(self, name: String, durable: Bool, exclusive: Bool, autoDelete: Bool, passive: Bool, args: FieldTable) -> QueueInfo ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDeclare(QueueDeclareArgs{
 			queue: name
@@ -960,6 +1143,11 @@ def AmqpChannel {
 	/// Binds `queue` to `exchange` with `routingKey` (`Queue.Bind` / `Queue.BindOk`).
 
 	pub fun QueueBind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueBind(QueueBindArgs{
 			queue: queue
@@ -978,6 +1166,11 @@ def AmqpChannel {
 	/// Unbinds `queue` from `exchange` with `routingKey` (`Queue.Unbind` / `Queue.UnbindOk`).
 
 	pub fun QueueUnbind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueUnbind(QueueUnbindArgs{
 			queue: queue
@@ -995,6 +1188,11 @@ def AmqpChannel {
 	/// Purges all ready messages from `queue` (`Queue.Purge` / `Queue.PurgeOk`), returning the count removed.
 
 	pub fun QueuePurge(self, queue: String) -> U32 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .QueuePurge(QueuePurgeArgs{ queue: queue; noWait: false }))
 		let reply = try ReadSyncMethod(self.conn, self.state)
@@ -1007,6 +1205,11 @@ def AmqpChannel {
 	/// Deletes `queue` (`Queue.Delete` / `Queue.DeleteOk`), returning the number of purged messages.
 
 	pub fun QueueDelete(self, queue: String, ifUnused: Bool, ifEmpty: Bool) -> U32 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDelete(QueueDeleteArgs{
 			queue: queue
@@ -1024,6 +1227,11 @@ def AmqpChannel {
 	/// Configures channel quality-of-service prefetch limits (`Basic.Qos` / `Basic.QosOk`).
 
 	pub fun Qos(self, prefetchCount: U16, prefetchSize: U32, global: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicQos(BasicQosArgs{
 			prefetchSize: prefetchSize
@@ -1040,6 +1248,11 @@ def AmqpChannel {
 	/// Enables RabbitMQ publisher confirms on this channel (`Confirm.Select` / `Confirm.SelectOk`).
 
 	pub fun ConfirmSelect(self) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .ConfirmSelect(ConfirmSelectArgs{ noWait: false }))
 		let reply = try ReadSyncMethod(self.conn, self.state)
@@ -1056,7 +1269,9 @@ def AmqpChannel {
 	/// without waiting for a broker confirmation. Returns the 1-based publish sequence number when
 	/// publisher confirm mode is active, or `0` otherwise.
 
-	pub fun PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+	// Internal helpers assume the caller holds the connection lock.
+
+	fun PublishAsyncLocked(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
 		try self.EnsureOpen()
 		let chId = (*self.state).channelId
 		let frameMax = (*self.conn).frameMax
@@ -1073,9 +1288,7 @@ def AmqpChannel {
 		.Ok(seqNo)
 	}
 
-	/// Waits for the broker's publisher confirmation (`Basic.Ack` or `Basic.Nack`) covering `targetSeqNo`.
-
-	pub fun WaitForConfirm(self, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+	fun WaitForConfirmLocked(self, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
 		try self.EnsureOpen()
 		if !(*self.state).confirmMode {
 			return .Err(AmqpError.Client("amqp: channel is not in publisher confirm mode"))
@@ -1097,15 +1310,40 @@ def AmqpChannel {
 		.Err(AmqpError.Client("amqp: channel closed"))
 	}
 
+	pub fun PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		self.PublishAsyncLocked(exchange, routingKey, mandatory, immediate, props, body)
+	}
+
+	/// Waits for the broker's publisher confirmation (`Basic.Ack` or `Basic.Nack`) covering `targetSeqNo`.
+
+	pub fun WaitForConfirm(self, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		self.WaitForConfirmLocked(targetSeqNo)
+	}
+
 	/// Publishes a message with `props` and `body` to `exchange` / `routingKey`.
 	///
 	/// When `ConfirmSelect()` has been enabled on this channel, automatically waits for the
 	/// broker's publisher confirmation and returns `AmqpError.PublishNack` if the broker nacks it.
 
 	pub fun Publish(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Unit ! AmqpError {
-		let seqNo = try self.PublishAsync(exchange, routingKey, mandatory, immediate, props, body)
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		let seqNo = try self.PublishAsyncLocked(exchange, routingKey, mandatory, immediate, props, body)
 		if (*self.state).confirmMode {
-			let confirm = try self.WaitForConfirm(seqNo)
+			let confirm = try self.WaitForConfirmLocked(seqNo)
 			if !confirm.ack { return .Err(AmqpError.PublishNack(confirm.deliveryTag)) }
 		}
 		.Ok(.())
@@ -1115,6 +1353,11 @@ def AmqpChannel {
 	/// Returns `.Ok(.None)` when the queue is empty (`Basic.GetEmpty`).
 
 	pub fun BasicGet(self, queue: String, noAck: Bool) -> ?Delivery ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicGet(BasicGetArgs{ queue: queue; noAck: noAck }))
 		let reply = try ReadSyncMethod(self.conn, self.state)
@@ -1141,6 +1384,11 @@ def AmqpChannel {
 	/// the broker-assigned (or confirmed) consumer tag.
 
 	pub fun BasicConsume(self, queue: String, consumerTag: String, noLocal: Bool, noAck: Bool, exclusive: Bool, args: FieldTable) -> String ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicConsume(BasicConsumeArgs{
 			queue: queue
@@ -1161,6 +1409,11 @@ def AmqpChannel {
 	/// Cancels an active consumer (`Basic.Cancel` / `Basic.CancelOk`).
 
 	pub fun BasicCancel(self, consumerTag: String) -> String ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicCancel(BasicCancelArgs{ consumerTag: consumerTag; noWait: false }))
 		let reply = try ReadSyncMethod(self.conn, self.state)
@@ -1173,6 +1426,11 @@ def AmqpChannel {
 	/// Blocks until the next `Basic.Deliver` message arrives on this channel and returns it.
 
 	pub fun NextDelivery(self) -> Delivery ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		for {
 			if let .Some(d) = PopQueuedDelivery(self.state) {
@@ -1194,6 +1452,11 @@ def AmqpChannel {
 	/// Acknowledges one or multiple delivered messages (`Basic.Ack`).
 
 	pub fun Ack(self, deliveryTag: U64, multiple: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		SendMethodRaw(self.conn, (*self.state).channelId, .BasicAck(BasicAckArgs{ deliveryTag: deliveryTag; multiple: multiple }))
 	}
@@ -1201,6 +1464,11 @@ def AmqpChannel {
 	/// Negatively acknowledges one or multiple delivered messages (`Basic.Nack`, RabbitMQ extension).
 
 	pub fun Nack(self, deliveryTag: U64, multiple: Bool, requeue: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		SendMethodRaw(self.conn, (*self.state).channelId, .BasicNack(BasicNackArgs{ deliveryTag: deliveryTag; multiple: multiple; requeue: requeue }))
 	}
@@ -1208,6 +1476,11 @@ def AmqpChannel {
 	/// Rejects a single delivered message (`Basic.Reject`).
 
 	pub fun Reject(self, deliveryTag: U64, requeue: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		try self.EnsureOpen()
 		SendMethodRaw(self.conn, (*self.state).channelId, .BasicReject(BasicRejectArgs{ deliveryTag: deliveryTag; requeue: requeue }))
 	}
@@ -1215,6 +1488,11 @@ def AmqpChannel {
 	/// Drains and returns any asynchronous `Basic.Return` messages received on this channel.
 
 	pub fun TakeReturnedMessages(self) -> List[ReturnedMessage] {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
 		let rs = (*self.state).returns
 		let out: List[ReturnedMessage] = List[ReturnedMessage].WithCapacity(rs.Len())
 		if rs.Len() > 0 {
@@ -1233,22 +1511,29 @@ def AmqpChannel {
 	/// Gracefully closes this channel with an explicit reply code and reason text.
 
 	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
-		if (*self.state).closed || (*self.conn).closed {
-			(*self.state).closed = true
-			return .Ok(.())
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
 		}
 		let chId = (*self.state).channelId
-		try SendMethodRaw(self.conn, chId, .ChannelClose(ChannelCloseArgs{
+		if (*self.state).closed || (*conn).closed {
+			(*self.state).closed = true
+			ReleaseChannelId(conn, chId)
+			return .Ok(.())
+		}
+		try SendMethodRaw(conn, chId, .ChannelClose(ChannelCloseArgs{
 			replyCode: replyCode
 			replyText: replyText
 			classId: 0 as U16
 			methodId: 0 as U16
 		}))
 		for {
-			let f = match ReadNextFrameForChannel(self.conn, chId) {
+			let f = match ReadNextFrameForChannel(conn, chId) {
 				.Ok(frame) => frame
 				.Err(e) => {
 					(*self.state).closed = true
+					ReleaseChannelId(conn, chId)
 					return .Err(e)
 				}
 			}
@@ -1257,11 +1542,13 @@ def AmqpChannel {
 					match m {
 						.ChannelCloseOk => {
 							(*self.state).closed = true
+							ReleaseChannelId(conn, chId)
 							return .Ok(.())
 						}
 						.ChannelClose(_) => {
-							_ = SendMethodRaw(self.conn, chId, .ChannelCloseOk)
+							_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
 							(*self.state).closed = true
+							ReleaseChannelId(conn, chId)
 							return .Ok(.())
 						}
 						_ => {}
