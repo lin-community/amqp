@@ -4,6 +4,8 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import core.mem
+
 // --- Protocol Constants ---
 
 /// AMQP 0-9-1 protocol major version (`0`).
@@ -162,32 +164,28 @@ pub fun EffectiveFrameMax(frameMax: U32) -> I64 {
 /// Reinterprets an IEEE-754 `F32` as its raw 32-bit unsigned integer bit pattern.
 pub fun F32ToBits(v: F32) -> U32 {
 	unsafe {
-		var f: F32 = v
-		*(&f as *U32)
+		mem.BitCast[U32, F32](v)
 	}
 }
 
 /// Reinterprets a raw 32-bit unsigned integer bit pattern as an IEEE-754 `F32`.
 pub fun F32FromBits(bits: U32) -> F32 {
 	unsafe {
-		var b: U32 = bits
-		*(&b as *F32)
+		mem.BitCast[F32, U32](bits)
 	}
 }
 
 /// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
 pub fun F64ToBits(v: F64) -> U64 {
 	unsafe {
-		var f: F64 = v
-		*(&f as *U64)
+		mem.BitCast[U64, F64](v)
 	}
 }
 
 /// Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
 pub fun F64FromBits(bits: U64) -> F64 {
 	unsafe {
-		var b: U64 = bits
-		*(&b as *F64)
+		mem.BitCast[F64, U64](bits)
 	}
 }
 

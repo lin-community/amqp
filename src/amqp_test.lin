@@ -957,3 +957,88 @@ fun TestAmqpConfigWriteTimeoutDefaultAndUrlSync(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 }
+
+@Test
+fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
+	// IEEE-754 F32 edge bit patterns: +1.5, -2.25, -0.0, +0.0, +/-Inf, quiet NaN payload,
+	// smallest positive subnormal, largest subnormal, and max finite.
+	let f32Cases: List[U32] = [0x3FC00000u32, 0xC0100000u32, 0x80000000u32, 0x00000000u32, 0x7F800000u32, 0xFF800000u32, 0x7FC01234u32, 0x00000001u32, 0x007FFFFFu32, 0x7F7FFFFFu32]
+	var fi: I64 = 0
+	for fi < f32Cases.Len() {
+		let bits = f32Cases[fi]
+		let v = F32FromBits(bits)
+		t.Assert(F32ToBits(v) == bits, "F32 bit roundtrip mismatch at case " + I64ToString(fi))
+
+		var tbl = FieldTable.New()
+		tbl.Set("f", .F32(v))
+		let encoded = match tbl.Encode() {
+			.Ok(bs) => bs
+			.Err(e) => {
+				t.Fail("F32 FieldTable.Encode failed: " + e.ToString())
+				return
+			}
+		}
+		// Table body: key short-string "f" (0x01 'f'), F32 tag 'f', then 4 big-endian payload bytes.
+		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 7 as U8, 1 as U8, b'f', b'f', (bits >> 24u32 & 0xFFu32) as U8, (bits >> 16u32 & 0xFFu32) as U8, (bits >> 8u32 & 0xFFu32) as U8, (bits & 0xFFu32) as U8]
+		t.Assert(BytesEqual(encoded, expected), "F32 AMQP wire encoding mismatch at case " + I64ToString(fi))
+
+		let decoded = match FieldTable.Decode(encoded, 0) {
+			.Ok(pair) => {
+				t.Equal(pair.1, encoded.Len())
+				pair.0
+			}
+			.Err(e) => {
+				t.Fail("F32 FieldTable.Decode failed: " + e.ToString())
+				return
+			}
+		}
+		match decoded.Get("f") {
+			.Some(.F32(dv)) => t.Assert(F32ToBits(dv) == bits, "F32 decoded bits mismatch at case " + I64ToString(fi))
+			_ => t.Fail("F32 decoded variant mismatch at case " + I64ToString(fi))
+		}
+		fi += 1
+	}
+
+	// IEEE-754 F64 edge bit patterns: +1.5, -4.1, -0.0, +0.0, +/-Inf, quiet NaN payload,
+	// smallest positive subnormal, largest subnormal, and max finite.
+	let f64Cases: List[U64] = [0x3FF8000000000000u64, 0xC010666666666666u64, 0x8000000000000000u64, 0x0000000000000000u64, 0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x7FF8123456789ABCu64, 0x0000000000000001u64, 0x000FFFFFFFFFFFFFu64, 0x7FEFFFFFFFFFFFFFu64]
+	var di: I64 = 0
+	for di < f64Cases.Len() {
+		let bits = f64Cases[di]
+		let v = F64FromBits(bits)
+		t.Assert(F64ToBits(v) == bits, "F64 bit roundtrip mismatch at case " + I64ToString(di))
+
+		var tbl = FieldTable.New()
+		tbl.Set("f", .F64(v))
+		let encoded = match tbl.Encode() {
+			.Ok(bs) => bs
+			.Err(e) => {
+				t.Fail("F64 FieldTable.Encode failed: " + e.ToString())
+				return
+			}
+		}
+		// Table body: key short-string "f" (0x01 'f'), F64 tag 'd', then 8 big-endian payload bytes.
+		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 11 as U8, 1 as U8, b'f', b'd', (bits >> 56u64 & 0xFFu64) as U8, (bits >> 48u64 & 0xFFu64) as U8, (bits >> 40u64 & 0xFFu64) as U8, (bits >> 32u64 & 0xFFu64) as U8, (bits >> 24u64 & 0xFFu64) as U8, (bits >> 16u64 & 0xFFu64) as U8, (bits >> 8u64 & 0xFFu64) as U8, (bits & 0xFFu64) as U8]
+		t.Assert(BytesEqual(encoded, expected), "F64 AMQP wire encoding mismatch at case " + I64ToString(di))
+
+		let decoded = match FieldTable.Decode(encoded, 0) {
+			.Ok(pair) => {
+				t.Equal(pair.1, encoded.Len())
+				pair.0
+			}
+			.Err(e) => {
+				t.Fail("F64 FieldTable.Decode failed: " + e.ToString())
+				return
+			}
+		}
+		match decoded.Get("f") {
+			.Some(.F64(dv)) => t.Assert(F64ToBits(dv) == bits, "F64 decoded bits mismatch at case " + I64ToString(di))
+			_ => t.Fail("F64 decoded variant mismatch at case " + I64ToString(di))
+		}
+		di += 1
+	}
+
+	// Concrete endianness anchors: IEEE-754 +1.5 must encode as 3f c0 00 00 / 3f f8 00..00.
+	t.Assert(F32ToBits(1.5 as F32) == 0x3FC00000u32, "+1.5 F32 bits")
+	t.Assert(F64ToBits(1.5) == 0x3FF8000000000000u64, "+1.5 F64 bits")
+}
