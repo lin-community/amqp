@@ -99,6 +99,9 @@ LIN_AMQP_TEST_URL="amqp://guest:guest@127.0.0.1:5672/%2F" lin test --no-cache -v
 - **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `AmqpConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
 - **Shared `bytes` helper migration (AMQP-5)**: `lin-community/bytes` is not yet published to the package registry, and this pure-Lin package must not carry a path dependency. The small internal byte/string helpers (`BytesToString`/`StringToBytes`/`BytesEqual`/`SliceBytes`/`PushBytes`) therefore remain local for now and are documented to switch to the registry `bytes` package after its release.
 - **Frame size cap**: inbound frames are validated against the negotiated `frameMax` (normalized to `[MIN_FRAME_MAX, MAX_FRAME_MAX]`, with `0` mapping to `DEFAULT_FRAME_MAX`). A peer declaring a frame larger than that is rejected with an `AmqpError.Protocol` error before the payload is buffered or allocated.
+- **No TLS**: connections are plaintext AMQP only; TLS / `amqps://` is not supported.
+- **No active heartbeat timer**: incoming broker heartbeats receive automatic replies and `SendHeartbeat` can be called manually, but no background timer sends heartbeats during idle periods.
+- **Unbounded inbound body size**: individual frames are bounded by `frameMax`, but reassembled inbound message bodies have no configurable size limit.
 
 ## License
 
