@@ -6,6 +6,7 @@
 import std.net
 import std.os
 import std.testing
+import std.time
 
 struct MockStoredMsg {
 	exchange: String
@@ -13,6 +14,61 @@ struct MockStoredMsg {
 	props: BasicProperties
 	body: List[U8]
 	redelivered: Bool
+}
+
+fun TestLoopbackPair() -> struct(net.TcpStream, net.TcpStream) ! String {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => return .Err("listen failed: " + e)
+	}
+	let port = listener.Port()
+	let client = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			return .Err("connect failed: " + e)
+		}
+	}
+	let server = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			listener.Close()
+			var c = client
+			c.Close()
+			return .Err("accept failed: " + e)
+		}
+	}
+	listener.Close()
+	.Ok(.(client, server))
+}
+
+fun TestConnState(stream: net.TcpStream) -> ^AmqpConnState {
+	let emptyBuf: List[U8] = []
+	let emptyQueues: List[ChannelFrameQueue] = []
+	box AmqpConnState{
+		stream: stream
+		readBuf: emptyBuf
+		readPos: 0
+		config: AmqpConfig.Default()
+		channelMax: 0 as U16
+		frameMax: DEFAULT_FRAME_MAX
+		heartbeat: 0 as U16
+		nextChannelId: 1 as U16
+		serverProperties: FieldTable.New()
+		closed: false
+		closeError: .None
+		pendingQueues: emptyQueues
+	}
+}
+
+fun TestPatternBytes(n: I64, seed: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 31 + seed & 0xFF) as U8)
+		i += 1
+	}
+	out
 }
 
 // --- In-Process Loopback Mock AMQP 0-9-1 Broker ---
@@ -644,6 +700,292 @@ fun TestInboundRejectsFrameExceedingNegotiatedFrameMax(t: ^testing.Test) {
 	}
 	_ = srvTask.Join()
 	listener.Close()
+}
+
+@Test
+fun TestFragmentedAndLargeFrameWireRead(t: ^testing.Test) {
+	let pair = match TestLoopbackPair() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let serverStream = pair.1
+	let st = TestConnState(pair.0)
+
+	let smallPayload = TestPatternBytes(32, 1)
+	let smallWire = EncodeFrame(Frame{ frameType: .Method; channel: 3 as U16; payload: smallPayload })
+	let big1Payload = TestPatternBytes(70000, 17)
+	let big2Payload = TestPatternBytes(9000, 53)
+	let big1Wire = EncodeFrame(Frame{ frameType: .Body; channel: 5 as U16; payload: big1Payload })
+	let big2Wire = EncodeFrame(Frame{ frameType: .Body; channel: 5 as U16; payload: big2Payload })
+
+	let srvTask = spawn {
+		var out = serverStream
+		// Deliver header bytes in separate fragments so the decoder sees partial frames.
+		_ = SendAllBytes(out, SliceBytes(smallWire, 0, 3))
+		time.SleepMillis(2)
+		_ = SendAllBytes(out, SliceBytes(smallWire, 3, 8))
+		time.SleepMillis(2)
+		_ = SendAllBytes(out, SliceBytes(smallWire, 8, smallWire.Len()))
+		// Send two adjacent large frames to exercise read-buffer compaction with a remainder.
+		let combined: List[U8] = List[U8].WithCapacity(big1Wire.Len() + big2Wire.Len())
+		combined.AppendSlice(big1Wire[0..big1Wire.Len()])
+		combined.AppendSlice(big2Wire[0..big2Wire.Len()])
+		_ = SendAllBytes(out, combined)
+		out.Close()
+		0
+	}
+
+	let fSmall = match ReadOneFrameFromWire(st) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("fragmented small frame read failed: " + e.ToString())
+			ForceCloseConn(st)
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Assert(fSmall.frameType == .Method, "fragmented frame type mismatch")
+	t.Equal(fSmall.channel, 3 as U16)
+	t.Assert(BytesEqual(fSmall.payload, smallPayload), "fragmented frame payload mismatch")
+
+	let fBig1 = match ReadOneFrameFromWire(st) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("large frame 1 read failed: " + e.ToString())
+			ForceCloseConn(st)
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Assert(fBig1.frameType == .Body, "large frame 1 type mismatch")
+	t.Equal(fBig1.channel, 5 as U16)
+	t.Assert(BytesEqual(fBig1.payload, big1Payload), "large frame 1 payload mismatch")
+	// Consumed prefix (>= READ_BUF_COMPACT_THRESHOLD) must compact in place, resetting readPos.
+	t.Equal((*st).readPos, 0)
+	t.Assert((*st).readBuf.Len() <= big2Wire.Len(), "read buffer retained consumed prefix after compaction")
+
+	let fBig2 = match ReadOneFrameFromWire(st) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("large frame 2 read failed: " + e.ToString())
+			ForceCloseConn(st)
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Assert(fBig2.frameType == .Body, "large frame 2 type mismatch")
+	t.Assert(BytesEqual(fBig2.payload, big2Payload), "large frame 2 payload mismatch after read-buffer compaction")
+
+	_ = srvTask.Join()
+	ForceCloseConn(st)
+}
+
+@Test
+fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
+	let emptyDeliv: List[Delivery] = []
+	let emptyRet: List[ReturnedMessage] = []
+	let emptyConf: List[PublisherConfirm] = []
+	let ch = box AmqpChannelState{
+		channelId: 1 as U16
+		closed: false
+		confirmMode: true
+		nextPublishSeqNo: 0 as U64
+		deliveries: emptyDeliv
+		deliveryHead: 0
+		returns: emptyRet
+		confirms: emptyConf
+		confirmHead: 0
+	}
+	var i: I64 = 0
+	for i < 100 {
+		(*ch).deliveries.Push(Delivery{
+			consumerTag: "ctag"
+			deliveryTag: (i + 1) as U64
+			redelivered: false
+			exchange: ""
+			routingKey: "rk"
+			properties: BasicProperties.Empty()
+			body: StringToBytes(I64ToString(i + 1))
+			messageCount: 0 as U32
+		})
+		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (i + 1) as U64; ack: true; multiple: false })
+		i += 1
+	}
+
+	// Advance past QUEUE_COMPACT_THRESHOLD so both queues compact consumed prefixes once.
+	i = 0
+	for i < 70 {
+		let d = match PopQueuedDelivery(ch) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing queued delivery while compacting: " + I64ToString(i + 1))
+				return
+			}
+		}
+		t.Equal(d.deliveryTag, (i + 1) as U64)
+		let c = match TakeQueuedConfirm(ch, (i + 1) as U64) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing queued confirm while compacting: " + I64ToString(i + 1))
+				return
+			}
+		}
+		t.Equal(c.deliveryTag, (i + 1) as U64)
+		i += 1
+	}
+	t.Equal((*ch).deliveries.Len(), 36)
+	t.Equal((*ch).deliveryHead, 6)
+	t.Equal((*ch).confirms.Len(), 36)
+	t.Equal((*ch).confirmHead, 6)
+
+	// Append after compaction and drain the full mixed FIFO order.
+	i = 0
+	for i < 100 {
+		(*ch).deliveries.Push(Delivery{
+			consumerTag: "ctag"
+			deliveryTag: (101 + i) as U64
+			redelivered: false
+			exchange: ""
+			routingKey: "rk"
+			properties: BasicProperties.Empty()
+			body: StringToBytes(I64ToString(101 + i))
+			messageCount: 0 as U32
+		})
+		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (101 + i) as U64; ack: true; multiple: false })
+		i += 1
+	}
+	var expectedTag: U64 = 71 as U64
+	for expectedTag <= 200 as U64 {
+		let d = match PopQueuedDelivery(ch) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing delivery after compaction append at tag " + I64ToString(expectedTag as I64))
+				return
+			}
+		}
+		t.Equal(d.deliveryTag, expectedTag)
+		let c = match TakeQueuedConfirm(ch, expectedTag) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing confirm after compaction append at tag " + I64ToString(expectedTag as I64))
+				return
+			}
+		}
+		t.Equal(c.deliveryTag, expectedTag)
+		expectedTag = expectedTag + 1 as U64
+	}
+	t.Equal((*ch).deliveries.Len(), 0)
+	t.Equal((*ch).deliveryHead, 0)
+	t.Equal((*ch).confirms.Len(), 0)
+	t.Equal((*ch).confirmHead, 0)
+	match PopQueuedDelivery(ch) {
+		.None => {}
+		.Some(_) => t.Fail("deliveries should be empty after full drain")
+	}
+
+	// Out-of-order confirm removal preserves FIFO ordering of remaining entries.
+	(*ch).confirms.Push(PublisherConfirm{ deliveryTag: 10 as U64; ack: true; multiple: false })
+	(*ch).confirms.Push(PublisherConfirm{ deliveryTag: 11 as U64; ack: true; multiple: false })
+	(*ch).confirms.Push(PublisherConfirm{ deliveryTag: 12 as U64; ack: true; multiple: false })
+	match TakeQueuedConfirm(ch, 12 as U64) {
+		.Some(c) => t.Equal(c.deliveryTag, 12 as U64)
+		.None => t.Fail("missing out-of-order confirm tag 12")
+	}
+	match TakeQueuedConfirm(ch, 10 as U64) {
+		.Some(c) => t.Equal(c.deliveryTag, 10 as U64)
+		.None => t.Fail("missing out-of-order confirm tag 10")
+	}
+	match TakeQueuedConfirm(ch, 11 as U64) {
+		.Some(c) => t.Equal(c.deliveryTag, 11 as U64)
+		.None => t.Fail("missing out-of-order confirm tag 11")
+	}
+	match TakeQueuedConfirm(ch, 13 as U64) {
+		.None => {}
+		.Some(_) => t.Fail("unexpected confirm tag 13")
+	}
+	t.Equal((*ch).confirms.Len(), 0)
+	t.Equal((*ch).confirmHead, 0)
+
+	// Pending per-channel frame queue compaction under interleaved pop/push.
+	let pair = match TestLoopbackPair() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let st = TestConnState(pair.0)
+	var srv = pair.1
+	srv.Close()
+	i = 0
+	for i < 100 {
+		EnqueuePendingFrame(st, Frame{
+			frameType: .Body
+			channel: 7 as U16
+			payload: StringToBytes(I64ToString(i))
+		})
+		i += 1
+	}
+	i = 0
+	for i < 70 {
+		let f = match PopPendingFrame(st, 7 as U16) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing pending frame while compacting: " + I64ToString(i))
+				ForceCloseConn(st)
+				return
+			}
+		}
+		t.Equal(BytesToString(f.payload), I64ToString(i))
+		i += 1
+	}
+	t.Equal((*st).pendingQueues[0].frames.Len(), 36)
+	t.Equal((*st).pendingQueues[0].head, 6)
+	i = 0
+	for i < 100 {
+		EnqueuePendingFrame(st, Frame{
+			frameType: .Body
+			channel: 7 as U16
+			payload: StringToBytes(I64ToString(100 + i))
+		})
+		i += 1
+	}
+	var expected: I64 = 70
+	for expected < 200 {
+		let f = match PopPendingFrame(st, 7 as U16) {
+			.Some(v) => v
+			.None => {
+				t.Fail("missing pending frame after compaction append at " + I64ToString(expected))
+				ForceCloseConn(st)
+				return
+			}
+		}
+		t.Equal(BytesToString(f.payload), I64ToString(expected))
+		expected += 1
+	}
+	t.Equal((*st).pendingQueues[0].frames.Len(), 0)
+	t.Equal((*st).pendingQueues[0].head, 0)
+	match PopPendingFrame(st, 7 as U16) {
+		.None => {}
+		.Some(_) => t.Fail("pending frame queue should be empty")
+	}
+	match PopPendingFrame(st, 99 as U16) {
+		.None => {}
+		.Some(_) => t.Fail("unknown channel should have no pending frames")
+	}
+	let emptySend: List[U8] = []
+	match SendAllBytes((*st).stream, emptySend) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("empty SendAllBytes should succeed: " + e.ToString())
+	}
+	ForceCloseConn(st)
+	match SendAllBytes((*st).stream, StringToBytes("x")) {
+		.Ok(_) => t.Fail("SendAllBytes on closed stream must fail")
+		.Err(e) => t.Assert(e.kind == .Client, "closed stream send must be a Client error")
+	}
 }
 
 @Test

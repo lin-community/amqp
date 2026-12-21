@@ -94,7 +94,6 @@ struct AmqpChannelState {
 	confirmHead: I64
 }
 
-const AMQP_SEND_CHUNK_SIZE: I64 = 65536
 const READ_BUF_COMPACT_THRESHOLD: I64 = 65536
 const QUEUE_COMPACT_THRESHOLD: I64 = 64
 
@@ -105,38 +104,31 @@ const QUEUE_COMPACT_THRESHOLD: I64 = 64
 // --- Low-Level Wire Transport Helpers ---
 
 fun SliceList[T](src: List[T], start: I64, end: I64) -> List[T] {
-	let out: List[T] = []
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		out.Push(src[i])
-		i += 1
+	let n = src.Len()
+	let lo = if start < 0 {
+		0
+	} else if start > n {
+		n
+	} else {
+		start
 	}
+	var hi = if end > n { n } else { end }
+	if hi < lo {
+		hi = lo
+	}
+	let out: List[T] = List[T].WithCapacity(hi - lo)
+	out.AppendSlice(src[lo..hi])
 	out
 }
 
 fun SendAllBytes(stream: net.TcpStream, bytes: List[U8]) -> Unit ! AmqpError {
 	let total = bytes.Len()
 	if total == 0 { return .Ok(.()) }
-	var pos: I64 = 0
-	for pos < total {
-		let end = if pos + AMQP_SEND_CHUNK_SIZE < total { pos + AMQP_SEND_CHUNK_SIZE } else { total }
-		let chunk = BytesToStringRange(bytes, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			let sent = match stream.Send(piece) {
-				.Ok(n) => n
-				.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e))
-			}
-			if sent <= 0 {
-				return .Err(AmqpError.Client("amqp: socket closed during write"))
-			}
-			off += sent
-		}
-		pos = end
+	let data = String.FromBytes(bytes)
+	match stream.SendAll(data) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(AmqpError.Client("amqp: tcp send failed: " + e))
 	}
-	.Ok(.())
 }
 
 fun SendFrameRaw(conn: ^AmqpConnState, frame: Frame) -> Unit ! AmqpError {
@@ -161,7 +153,7 @@ fun CompactReadBuf(conn: ^AmqpConnState) {
 		(*conn).readPos = 0
 		return
 	}
-	if pos >= READ_BUF_COMPACT_THRESHOLD {
+	if pos >= READ_BUF_COMPACT_THRESHOLD && pos * 2 >= total {
 		(*conn).readBuf = SliceBytes((*conn).readBuf, pos, total)
 		(*conn).readPos = 0
 	}
@@ -183,6 +175,7 @@ fun ReadOneFrameFromWire(conn: ^AmqpConnState) -> Frame ! AmqpError {
 			(*conn).closed = true
 			return .Err(AmqpError.Client("amqp: connection closed by peer"))
 		}
+		(*conn).readBuf.Reserve(chunk.Len())
 		AppendStringBytes((*conn).readBuf, chunk)
 	}
 	.Err(AmqpError.Client("amqp: connection closed"))
@@ -198,7 +191,8 @@ fun EnqueuePendingFrame(conn: ^AmqpConnState, frame: Frame) {
 		}
 		i += 1
 	}
-	let fs: List[Frame] = [frame]
+	let fs: List[Frame] = List[Frame].WithCapacity(1)
+	fs.Push(frame)
 	qs.Push(ChannelFrameQueue{ channelId: frame.channel; frames: fs; head: 0 })
 }
 
@@ -342,8 +336,11 @@ fun BuildClientProperties(config: AmqpConfig) -> FieldTable {
 /// Encodes `Basic.Publish` + Content Header + Body frames into a single wire buffer
 /// (single-pass encoding with in-place frame-length backfilling), enforcing `frameMax`.
 pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8], frameMax: U32) -> List[U8] ! AmqpError {
-	let wire: List[U8] = []
 	let frameLimit = EffectiveFrameMax(frameMax)
+	let maxPayload = frameLimit - FRAME_OVERHEAD
+	let bodyFrames = if body.Len() == 0 { 0 } else { (body.Len() + maxPayload - 1) / maxPayload }
+	let estimated = FRAME_OVERHEAD * (2 + bodyFrames) + body.Len() + exchange.Len() + routingKey.Len() + 128
+	let wire: List[U8] = List[U8].WithCapacity(estimated)
 
 	// 1. Method frame (Basic.Publish) with placeholder frame size backfilled after encoding.
 	let methodStart = wire.Len()
@@ -397,6 +394,7 @@ def AmqpConn {
 			.Ok(s) => s
 			.Err(e) => return .Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
 		}
+		_ = stream.SetNoDelay(true)
 		if config.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(config.readTimeoutMs)
 		}
@@ -417,6 +415,7 @@ def AmqpConn {
 	/// Runs the AMQP 0-9-1 connection handshake over an already-connected `TcpStream`.
 
 	pub fun FromStream(stream: net.TcpStream, config: AmqpConfig) -> AmqpConn ! AmqpError {
+		_ = stream.SetNoDelay(true)
 		let emptyBuf: List[U8] = []
 		let emptyQueues: List[ChannelFrameQueue] = []
 		let st = box AmqpConnState{
@@ -836,14 +835,13 @@ fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConf
 					(*ch).confirmHead = head + 1
 					CompactConfirms(ch)
 				} else {
-					// Preserve ordering for out-of-order removals by rebuilding only the active range.
-					let kept: List[PublisherConfirm] = []
-					var j = head
-					for j < cs.Len() {
-						if j != i {
-							kept.Push(cs[j])
-						}
-						j += 1
+					// Preserve ordering for out-of-order removals by slicing out the removed entry.
+					let kept: List[PublisherConfirm] = List[PublisherConfirm].WithCapacity(cs.Len() - head - 1)
+					if i > head {
+						kept.AppendSlice(cs[head..i])
+					}
+					if i + 1 < cs.Len() {
+						kept.AppendSlice(cs[i + 1..cs.Len()])
 					}
 					(*ch).confirms = kept
 					(*ch).confirmHead = 0
@@ -1217,12 +1215,10 @@ def AmqpChannel {
 	/// Drains and returns any asynchronous `Basic.Return` messages received on this channel.
 
 	pub fun TakeReturnedMessages(self) -> List[ReturnedMessage] {
-		let out: List[ReturnedMessage] = []
 		let rs = (*self.state).returns
-		var i: I64 = 0
-		for i < rs.Len() {
-			out.Push(rs[i])
-			i += 1
+		let out: List[ReturnedMessage] = List[ReturnedMessage].WithCapacity(rs.Len())
+		if rs.Len() > 0 {
+			out.AppendSlice(rs[0..rs.Len()])
 		}
 		rs.Clear()
 		out

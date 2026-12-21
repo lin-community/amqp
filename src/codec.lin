@@ -83,19 +83,24 @@ pub fun AppendStringBytes(dst: List[U8], s: String) {
 
 /// Converts `bytes[start..end]` into a `String`, preserving all octets (`0x00..0xFF`).
 pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > bytes.Len() { bytes.Len() } else { end }
-	for i < limit {
-		sb.AppendByte(bytes[i])
-		i += 1
+	let n = bytes.Len()
+	let lo = if start < 0 {
+		0
+	} else if start > n {
+		n
+	} else {
+		start
 	}
-	sb.Build()
+	var hi = if end > n { n } else { end }
+	if hi < lo {
+		hi = lo
+	}
+	String.FromBytes(bytes[lo..hi])
 }
 
 /// Converts a raw byte list into a `String`, preserving all octets (`0x00..0xFF`).
 pub fun BytesToString(bytes: List[U8]) -> String {
-	BytesToStringRange(bytes, 0, bytes.Len())
+	String.FromBytes(bytes)
 }
 
 /// Converts a `String` into a `List[U8]` containing its raw bytes.
@@ -117,30 +122,35 @@ pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
 }
 
 fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > buf.Len() { buf.Len() } else { end }
-	for i < limit {
-		out.Push(buf[i])
-		i += 1
+	let n = buf.Len()
+	let lo = if start < 0 {
+		0
+	} else if start > n {
+		n
+	} else {
+		start
 	}
+	var hi = if end > n { n } else { end }
+	if hi < lo {
+		hi = lo
+	}
+	let out: List[U8] = List[U8].WithCapacity(hi - lo)
+	out.AppendSlice(buf[lo..hi])
 	out
 }
 
 fun PushBytes(dst: List[U8], src: List[U8]) {
-	var i: I64 = 0
-	for i < src.Len() {
-		dst.Push(src[i])
-		i += 1
-	}
+	let n = src.Len()
+	if n == 0 { return }
+	dst.Reserve(n)
+	dst.AppendSlice(src[0..n])
 }
 
 fun PushStringBytes(dst: List[U8], s: String) {
-	var i: I64 = 0
-	for i < s.Len() {
-		dst.Push(s.ByteAt(i))
-		i += 1
-	}
+	let n = s.Len()
+	if n == 0 { return }
+	dst.Reserve(n)
+	dst.AppendSlice(s.Bytes())
 }
 
 /// Resolves a negotiated/provided `frame-max` into the effective wire frame byte limit.
@@ -365,14 +375,16 @@ pub fun PushFrameHeader(out: List[U8], frameType: FrameType, channel: U16, paylo
 
 /// Appends the wire encoding of `frame` (header + payload + `0xCE` frame-end) directly into `out`.
 pub fun EncodeFrameInto(out: List[U8], frame: Frame) {
-	PushFrameHeader(out, frame.frameType, frame.channel, frame.payload.Len())
+	let payloadLen = frame.payload.Len()
+	out.Reserve(FRAME_OVERHEAD + payloadLen)
+	PushFrameHeader(out, frame.frameType, frame.channel, payloadLen)
 	PushBytes(out, frame.payload)
 	out.Push(FRAME_END)
 }
 
 /// Encodes `frame` into a new wire byte list.
 pub fun EncodeFrame(frame: Frame) -> List[U8] {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(FRAME_OVERHEAD + frame.payload.Len())
 	EncodeFrameInto(out, frame)
 	out
 }
@@ -391,7 +403,7 @@ pub fun EncodeFrameIntoWithMax(out: List[U8], frame: Frame, frameMax: U32) -> Un
 
 /// Encodes `frame` into a new wire byte list, rejecting frames larger than `frameMax`.
 pub fun EncodeFrameWithMax(frame: Frame, frameMax: U32) -> List[U8] ! AmqpError {
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(FRAME_OVERHEAD + frame.payload.Len())
 	try EncodeFrameIntoWithMax(out, frame, frameMax)
 	.Ok(out)
 }
@@ -451,15 +463,13 @@ pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameM
 	if body.Len() == 0 { return }
 	let effectiveMax = EffectiveFrameMax(frameMax)
 	let maxPayload = effectiveMax - FRAME_OVERHEAD
+	let frameCount = (body.Len() + maxPayload - 1) / maxPayload
+	out.Reserve(body.Len() + frameCount * FRAME_OVERHEAD)
 	var off: I64 = 0
 	for off < body.Len() {
 		let end = if off + maxPayload > body.Len() { body.Len() } else { off + maxPayload }
 		PushFrameHeader(out, .Body, channel, end - off)
-		var i = off
-		for i < end {
-			out.Push(body[i])
-			i += 1
-		}
+		out.AppendSlice(body[off..end])
 		out.Push(FRAME_END)
 		off = end
 	}
@@ -470,10 +480,11 @@ pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameM
 /// Per AMQP 0-9-1, an empty body produces zero Body frames. When `frameMax` is `0`
 /// (unlimited), `DEFAULT_FRAME_MAX` is used as a safe chunk cap.
 pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Frame] {
-	let frames: List[Frame] = []
-	if body.Len() == 0 { return frames }
+	if body.Len() == 0 { return [] }
 	let effectiveMax = EffectiveFrameMax(frameMax)
 	let maxPayload = effectiveMax - FRAME_OVERHEAD
+	let frameCount = (body.Len() + maxPayload - 1) / maxPayload
+	let frames: List[Frame] = List[Frame].WithCapacity(frameCount)
 	var off: I64 = 0
 	for off < body.Len() {
 		var end = off + maxPayload
@@ -492,14 +503,23 @@ pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Fra
 
 /// Reassembles a sequence of `FrameType.Body` frames and validates the total size against `expectedSize`.
 pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> List[U8] ! AmqpError {
-	let out: List[U8] = []
+	var total: I64 = 0
 	var i: I64 = 0
 	for i < frames.Len() {
 		let f = frames[i]
 		if f.frameType != .Body {
 			return .Err(AmqpError.Protocol("amqp: expected Body frame during body reassembly"))
 		}
-		PushBytes(out, f.payload)
+		total += f.payload.Len()
+		i += 1
+	}
+	let out: List[U8] = List[U8].WithCapacity(total)
+	i = 0
+	for i < frames.Len() {
+		let payload = frames[i].payload
+		if payload.Len() > 0 {
+			out.AppendSlice(payload[0..payload.Len()])
+		}
 		i += 1
 	}
 	if out.Len() as U64 != expectedSize {
@@ -515,6 +535,7 @@ pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
 	if s.Len() > 255 {
 		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + I64ToString(s.Len()) + ")"))
 	}
+	buf.Reserve(1 + s.Len())
 	buf.Push(s.Len() as U8)
 	PushStringBytes(buf, s)
 	.Ok(.())
@@ -544,12 +565,14 @@ fun DecodeStringBody(buf: List[U8], slen: I64, start: I64, label: String) -> str
 
 /// Encodes an AMQP 0-9-1 `long-string` (4-byte big-endian length + bytes).
 pub fun EncodeLongString(buf: List[U8], s: String) {
+	buf.Reserve(4 + s.Len())
 	PushU32BE(buf, s.Len() as U32)
 	PushStringBytes(buf, s)
 }
 
 /// Encodes raw bytes as an AMQP 0-9-1 `long-string`.
 pub fun EncodeLongBytes(buf: List[U8], bs: List[U8]) {
+	buf.Reserve(4 + bs.Len())
 	PushU32BE(buf, bs.Len() as U32)
 	PushBytes(buf, bs)
 }
@@ -828,6 +851,9 @@ fun EncodeFieldValueInto(buf: List[U8], val: FieldValue, depth: I64) -> Unit ! A
 pub fun EncodeFieldTableInto(buf: List[U8], tbl: FieldTable, depth: I64) -> Unit ! AmqpError {
 	if depth > MAX_FIELD_NESTING {
 		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
+	}
+	if tbl.entries.Len() > 0 {
+		buf.Reserve(tbl.entries.Len() * 8)
 	}
 	let lenPos = ReserveU32BE(buf)
 	let bodyStart = buf.Len()
