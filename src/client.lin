@@ -6,6 +6,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
+import std.time
 
 pub struct QueueInfo {
 	pub name: String
@@ -118,23 +119,18 @@ fun SliceList[T](src: List[T], start: I64, end: I64) -> List[T] {
 fun SendAllBytes(stream: net.TcpStream, bytes: List[U8]) -> Unit ! AmqpError {
 	let total = bytes.Len()
 	if total == 0 { return .Ok(.()) }
+	var s = stream
 	var pos: I64 = 0
 	for pos < total {
 		let end = if pos + AMQP_SEND_CHUNK_SIZE < total { pos + AMQP_SEND_CHUNK_SIZE } else { total }
-		let chunk = BytesToStringRange(bytes, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			let sent = match stream.Send(piece) {
-				.Ok(n) => n
-				.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e))
-			}
-			if sent <= 0 {
-				return .Err(AmqpError.Client("amqp: socket closed during write"))
-			}
-			off += sent
+		let sent = match s.Write(bytes[pos..end]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(AmqpError.Client("amqp: tcp send failed: " + e.ToString()))
 		}
-		pos = end
+		if sent <= 0 {
+			return .Err(AmqpError.Client("amqp: socket closed during write"))
+		}
+		pos += sent
 	}
 	.Ok(.())
 }
@@ -175,15 +171,14 @@ fun ReadOneFrameFromWire(conn: ^AmqpConnState) -> Frame ! AmqpError {
 			CompactReadBuf(conn)
 			return .Ok(pair.0)
 		}
-		let chunk = match (*conn).stream.Recv(65536) {
-			.Ok(s) => s
-			.Err(e) => return .Err(AmqpError.Client("amqp: tcp recv failed: " + e))
+		let got = match (*conn).stream.Read((*conn).readBuf, 65536) {
+			.Ok(n) => n
+			.Err(e) => return .Err(AmqpError.Client("amqp: tcp recv failed: " + e.ToString()))
 		}
-		if chunk.Len() == 0 {
+		if got == 0 {
 			(*conn).closed = true
 			return .Err(AmqpError.Client("amqp: connection closed by peer"))
 		}
-		AppendStringBytes((*conn).readBuf, chunk)
 	}
 	.Err(AmqpError.Client("amqp: connection closed"))
 }
@@ -389,20 +384,26 @@ def AmqpConn {
 	/// Connects to an AMQP 0-9-1 broker using `config` and completes the full
 	/// `Start` / `StartOk` (SASL PLAIN) / `Tune` / `TuneOk` / `Open` / `OpenOk` handshake.
 	pub fun Connect(config: AmqpConfig) -> AmqpConn ! AmqpError {
-		let ip = match net.ResolveHost(config.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "': " + e))
+		if config.port < 0 || config.port > 65535 {
+			return .Err(AmqpError.Client("amqp: invalid port " + I64ToString(config.port)))
 		}
-		var stream = match net.TcpStream.Connect(ip, config.port) {
+		let ips = match net.Resolve(config.host) {
+			.Ok(addrs) => addrs
+			.Err(e) => return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "': " + e.ToString()))
+		}
+		if ips.Len() == 0 {
+			return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "'"))
+		}
+		var stream = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], config.port as U16)) {
 			.Ok(s) => s
-			.Err(e) => return .Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+			.Err(e) => return .Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e.ToString()))
 		}
 		if config.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(config.readTimeoutMs)
+			stream.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 		}
 		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
 		if writeTimeout > 0 {
-			stream.SetWriteTimeoutMs(writeTimeout)
+			stream.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
 		}
 		AmqpConn.FromStream(stream, config)
 	}

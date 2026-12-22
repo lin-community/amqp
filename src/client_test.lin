@@ -18,15 +18,11 @@ struct MockStoredMsg {
 // --- In-Process Loopback Mock AMQP 0-9-1 Broker ---
 
 fun MockReadExact(stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+	var s = stream
 	for buf.Len() < need {
-		match stream.Recv(65536) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { return false }
-				var i: I64 = 0
-				for i < chunk.Len() {
-					buf.Push(chunk.ByteAt(i))
-					i += 1
-				}
+		match s.Read(buf, 65536) {
+			.Ok(got) => {
+				if got == 0 { return false }
 			}
 			.Err(_) => return false
 		}
@@ -41,6 +37,7 @@ fun MockConsume(buf: List[U8], count: I64) {
 }
 
 fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
+	var s = stream
 	for {
 		match DecodeFrame(buf, 0) {
 			.Ok(.Some(pair)) => {
@@ -48,14 +45,9 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
 				return .Some(pair.0)
 			}
 			.Ok(.None) => {
-				match stream.Recv(65536) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .None }
-						var i: I64 = 0
-						for i < chunk.Len() {
-							buf.Push(chunk.ByteAt(i))
-							i += 1
-						}
+				match s.Read(buf, 65536) {
+					.Ok(got) => {
+						if got == 0 { return .None }
 					}
 					.Err(_) => return .None
 				}
@@ -387,14 +379,14 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 
 @Test
 fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	// Accept 2 connections: 1 auth failure, 1 full workflow session.
 	let srvTask = spawn {
@@ -608,14 +600,14 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 
 @Test
 fun TestInboundRejectsFrameExceedingNegotiatedFrameMax(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var st = s
@@ -1099,14 +1091,14 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var st = s
