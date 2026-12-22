@@ -1,0 +1,152 @@
+//! Benchmarks for AMQP 0-9-1 wire codec (encode/decode) and plaintext transport I/O.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+
+fun BenchBody(n: I64) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchPublishEncodeDecode1KB(b: ^testing.Bench) {
+	let body = BenchBody(1024)
+	var headers = FieldTable.New()
+	headers.Set("x-source", .LongString("bench"))
+	headers.Set("x-version", .I32(1 as I32))
+	let props = BasicProperties.Empty().WithContentType("application/json").WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithMessageId("bench-1").WithHeaders(headers)
+	let wire: List[U8] = match EncodePublishBytes(1 as U16, "orders.events", "order.created", true, false, props, body, DEFAULT_FRAME_MAX) {
+		.Ok(w) => w
+		.Err(_) => []
+	}
+
+	b.Run("encode_publish_1kb", (sb) => {
+		sb.SetBytes(body.Len())
+		sb.Iter(() => {
+			match EncodePublishBytes(1 as U16, "orders.events", "order.created", true, false, props, body, DEFAULT_FRAME_MAX) {
+				.Ok(w) => sb.Keep(w.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("decode_publish_1kb", (sb) => {
+		sb.SetBytes(wire.Len())
+		sb.Iter(() => {
+			var pos: I64 = 0
+			var frames: I64 = 0
+			for pos < wire.Len() {
+				match DecodeFrame(wire, pos) {
+					.Ok(.Some(pair)) => {
+						pos = pair.1
+						frames += 1
+					}
+					.Ok(.None) => break
+					.Err(_) => break
+				}
+			}
+			sb.Keep(frames)
+		})
+	})
+}
+
+@Bench
+fun BenchMethodAndFieldTableCodec(b: ^testing.Bench) {
+	var tbl = FieldTable.New()
+	var i: I64 = 0
+	for i < 8 {
+		tbl.Set("k" + I64ToString(i), .LongString("value-" + I64ToString(i)))
+		i += 1
+	}
+	let method = AmqpMethod.QueueDeclare(QueueDeclareArgs{
+		queue: "orders.worker"
+		durable: true
+		exclusive: false
+		autoDelete: false
+		passive: false
+		noWait: false
+		arguments: tbl
+	})
+	let wire: List[U8] = match EncodeMethod(method) {
+		.Ok(w) => w
+		.Err(_) => []
+	}
+
+	b.Run("encode_queue_declare", (sb) => {
+		sb.SetBytes(wire.Len())
+		sb.Iter(() => {
+			match EncodeMethod(method) {
+				.Ok(w) => sb.Keep(w.Len())
+				.Err(_) => {}
+			}
+		})
+	})
+
+	b.Run("decode_queue_declare", (sb) => {
+		sb.SetBytes(wire.Len())
+		sb.Iter(() => {
+			match DecodeMethod(wire) {
+				.Ok(m) => sb.Keep(m)
+				.Err(_) => {}
+			}
+		})
+	})
+}
+
+@Bench
+fun BenchTransportPlainLoopback(b: ^testing.Bench) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => return
+	}
+	let port = listener.Port() as I64
+	let clientTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		.Ok(s) => s
+		.Err(_) => {
+			listener.Close()
+			return
+		}
+	}
+	let serverTcp = match listener.Accept() {
+		.Ok(s) => s
+		.Err(_) => {
+			var c = clientTcp
+			c.Close()
+			listener.Close()
+			return
+		}
+	}
+	listener.Close()
+	var client = Transport.Plain(clientTcp)
+	var server = Transport.Plain(serverTcp)
+	defer {
+		client.Close()
+		server.Close()
+	}
+	let payload = BenchBody(256)
+	let recvBuf: List[U8] = List[U8].WithCapacity(512)
+
+	b.Run("plain_loopback_roundtrip_256b", (sb) => {
+		sb.SetBytes(payload.Len())
+		sb.Iter(() => {
+			let w = match client.WriteAll(payload.AsSlice()) {
+				.Ok(_) => true
+				.Err(_) => false
+			}
+			if w {
+				recvBuf.Clear()
+				match server.ReadInto(recvBuf, 512) {
+					.Ok(n) => sb.Keep(n)
+					.Err(_) => {}
+				}
+			}
+		})
+	})
+}

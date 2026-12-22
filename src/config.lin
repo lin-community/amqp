@@ -5,6 +5,9 @@
 /// Default AMQP 0-9-1 TCP port (`5672`).
 pub const DEFAULT_AMQP_PORT: I64 = 5672
 
+/// Default AMQP-over-TLS (`amqps://`) TCP port (`5671`).
+pub const DEFAULT_AMQPS_PORT: I64 = 5671
+
 /// Default maximum channel count requested by the client.
 pub const DEFAULT_CHANNEL_MAX: U16 = 2047 as U16
 
@@ -27,6 +30,14 @@ pub struct AmqpConfig {
 	pub writeTimeoutMs: I64 = 0
 	pub locale: String
 	pub product: String
+	/// Enables TLS 1.3 transport (`amqps://`). Default `false` keeps existing plaintext configs working.
+	pub tlsEnabled: Bool = false
+	/// Optional PEM-encoded root CA bundle used to verify the broker certificate.
+	/// Empty uses the system trust store.
+	pub rootCaPem: String = ""
+	/// Optional SNI / hostname override used for certificate verification.
+	/// Empty verifies against `host`.
+	pub serverName: String = ""
 }
 
 def AmqpConfig {
@@ -46,6 +57,9 @@ def AmqpConfig {
 			writeTimeoutMs: 30000
 			locale: "en_US"
 			product: "lin-amqp"
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
 		}
 	}
 
@@ -100,6 +114,15 @@ def AmqpConfig {
 	pub fun WithWriteTimeoutMs(self, writeTimeoutMs: I64) -> AmqpConfig {
 		var c = self
 		c.writeTimeoutMs = writeTimeoutMs
+		c
+	}
+
+	/// Returns a copy with TLS 1.3 enabled/disabled and optional CA PEM / server name.
+	pub fun WithTls(self, rootCaPem: String, serverName: String) -> AmqpConfig {
+		var c = self
+		c.tlsEnabled = true
+		c.rootCaPem = rootCaPem
+		c.serverName = serverName
 		c
 	}
 }
@@ -169,7 +192,8 @@ fun FindLastByte(s: String, target: U8) -> I64 {
 	-1
 }
 
-/// Parses an AMQP 0-9-1 URI (`amqp://[user[:pass]@]host[:port][/vhost][?params]`).
+/// Parses an AMQP 0-9-1 URI (`amqp://[user[:pass]@]host[:port][/vhost][?params]`)
+/// or an AMQP-over-TLS URI (`amqps://...`, enabling TLS 1.3 with default port 5671).
 ///
 /// Follows the RabbitMQ URI specification, including percent-decoding of credentials
 /// and virtual hosts (e.g. `amqp://guest:guest@127.0.0.1:5672/%2F` -> vhost `"/"`,
@@ -178,15 +202,17 @@ fun FindLastByte(s: String, target: U8) -> I64 {
 /// Supported query parameters: `heartbeat`, `channel_max`, `frame_max`,
 /// `connection_timeout` (ms), `read_timeout` (ms).
 pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
-	if url.StartsWith("amqps://") {
-		return .Err(AmqpError.Client("amqp: amqps:// (TLS) is not supported over plain std.net.TcpStream"))
-	}
-	if !url.StartsWith("amqp://") {
-		return .Err(AmqpError.Client("amqp: URL must start with amqp://"))
+	let isTls = url.StartsWith("amqps://")
+	if !isTls && !url.StartsWith("amqp://") {
+		return .Err(AmqpError.Client("amqp: URL must start with amqp:// or amqps://"))
 	}
 
 	var cfg = AmqpConfig.Default()
-	var rest = url.Slice(7, url.Len())
+	if isTls {
+		cfg.tlsEnabled = true
+		cfg.port = DEFAULT_AMQPS_PORT
+	}
+	var rest = if isTls { url.Slice(8, url.Len()) } else { url.Slice(7, url.Len()) }
 
 	// Split optional query string.
 	var query = ""

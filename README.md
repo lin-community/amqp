@@ -1,25 +1,28 @@
 # amqp
 
-Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and TCP client for the [Lin](https://github.com/linlang-dev/lin) programming language.
+Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.net` gated behind `@file:When(BuildTarget.HAS_NET)`). No C/librabbitmq FFI required.
+- **100% Pure Lin (`[pure]`)**: Built on Lin's standard library (`std.net` and `lin-community/tls`, gated behind `@file:When(BuildTarget.HAS_NET)`). No C/librabbitmq FFI required.
 - **Target-Independent AMQP 0-9-1 Binary Codec** (`src/codec.lin`, `src/methods.lin`, `src/config.lin`, `src/error.lin`):
   - Protocol header (`AMQP\x00\x00\x09\x01`), wire framing (`Method=1`, `Header=2`, `Body=3`, `Heartbeat=8`) with strict `0xCE` frame-end marker validation, bounded frame decoding/encoding (`DEFAULT_FRAME_MAX` 131072 default, `MIN_FRAME_MAX` 4096, `MAX_FRAME_MAX` 16 MiB hard cap; oversized declared frames fail fast before buffering), and multi-frame body splitting / reassembly respecting negotiated `frameMax`.
   - `ShortString`, `LongString`, `FieldValue` (`Bool`, `I8`/`I16`/`I32`/`I64`, `U8`/`U16`/`U32`, `F32`/`F64`, `LongString`, `ByteArray`, `Decimal`, `FieldArray`, `Timestamp`, nested `FieldTable`, `Void`) and ordered `FieldTable` codec (RabbitMQ / AMQP 0-9-1 errata type tags).
   - Full `BasicProperties` 16-bit presence bitmask codec (`contentType`, `contentEncoding`, `headers`, `deliveryMode`, `priority`, `correlationId`, `replyTo`, `expiration`, `messageId`, `timestamp`, `msgType`, `userId`, `appId`, `clusterId`).
   - Complete method codecs for `Connection.*`, `Channel.*`, `Exchange.*`, `Queue.*`, `Basic.*`, and RabbitMQ `Confirm.*` (`Confirm.Select` / `Confirm.SelectOk`) & `Basic.Nack`.
-  - `AmqpConfig` and RFC 3986 / RabbitMQ URI parser (`ParseAmqpUrl("amqp://user:pass@host:5672/%2F?heartbeat=30")`).
+  - `AmqpConfig` and RFC 3986 / RabbitMQ URI parser (`ParseAmqpUrl("amqp://user:pass@host:5672/%2F?heartbeat=30")`); `amqps://` enables TLS 1.3 with default port `5671`.
+- **Unified Plaintext / TLS 1.3 Transport** (`src/transport.lin`):
+  - `Transport.Plain(net.TcpStream)` / `Transport.Tls(tls.TlsStream)` with zero-copy `std.net` v2 reads/writes (`ReadInto`, `io.WriteAll`, IPv4/IPv6 resolution, read-buffer head-offset compaction).
+  - Default TLS verification against system roots (or a custom `rootCaPem` bundle) and the configured `serverName`/`host`; invalid certs, hostname mismatches, and plaintext downgrade attempts are rejected.
 - **High-Level `std.net` Client (`AmqpConn` & `AmqpChannel`, `src/client.lin`)**:
-  - `AmqpConn`: `Connect`, `ConnectUrl`, `FromStream`, `OpenChannel` (multi-channel multiplexing over one TCP connection), `SendHeartbeat` (plus automatic heartbeat replies), `Close`.
+  - `AmqpConn`: `Connect`, `ConnectUrl`, `FromStream` (plaintext), `FromTransport` (plaintext or pre-negotiated TLS), `OpenChannel` (multi-channel multiplexing over one connection), `SendHeartbeat` (plus automatic heartbeat replies), `Close`.
   - `AmqpChannel`: `ExchangeDeclare`, `ExchangeDelete`, `QueueDeclare`, `QueueBind`, `QueueUnbind`, `QueuePurge`, `QueueDelete`, `Qos`, `ConfirmSelect`, `Publish` (with automatic publisher confirm wait when enabled), `PublishAsync`, `WaitForConfirm`, `BasicGet`, `BasicConsume`, `BasicCancel`, `NextDelivery`, `Ack`, `Nack`, `Reject`, `TakeReturnedMessages`, `Close`.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/amqp" = "0.1.0"
+"lin-community/amqp" = "0.1.3"
 ```
 
 ```bash
@@ -78,14 +81,42 @@ pub fun Main() -> I64 {
 }
 ```
 
+### TLS 1.3 (`amqps://`)
+
+Connections use TLS 1.3 with certificate-chain and hostname verification enabled by default. You can also configure it explicitly with a custom CA bundle (for private/internal deployments):
+
+```lin
+import amqp
+
+fun ConnectTls() -> Unit ! amqp.AmqpError {
+	// amqps:// enables TLS and defaults to port 5671.
+	let conn = try amqp.AmqpConn.ConnectUrl("amqps://guest:guest@broker.example.com/%2F")
+
+	// Or with an explicit CA PEM and SNI/server name:
+	var cfg = amqp.AmqpConfig.New("broker.internal", 5671, "guest", "guest", "/")
+	cfg = cfg.WithTls(pemBundle, "broker.internal")
+	let conn2 = try amqp.AmqpConn.Connect(cfg)
+	_ = conn
+	defer { _ = conn2.Close() }
+	.Ok(.())
+}
+```
+
 ## Testing
 
-Default `lin test` runs 100% offline (unit tests + in-process loopback mock AMQP 0-9-1 broker):
+Default `lin test` runs 100% offline (unit tests + in-process loopback plaintext/TLS mock AMQP 0-9-1 broker):
 
 ```bash
 lin fmt --check
 lin check --deny-warnings
 lin test --no-cache
+lin test --no-cache --race
+```
+
+Benchmarks:
+
+```bash
+lin bench . --samples 5 --time 200ms
 ```
 
 To run the optional live RabbitMQ integration test against a local broker (e.g. `docker run --rm -p 5672:5672 rabbitmq:4-alpine`):
@@ -96,12 +127,11 @@ LIN_AMQP_TEST_URL="amqp://guest:guest@127.0.0.1:5672/%2F" lin test --no-cache -v
 
 ## Known Limitations
 
-- **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `AmqpConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
 - **Shared `bytes` helper migration (AMQP-5)**: `lin-community/bytes` is not yet published to the package registry, and this pure-Lin package must not carry a path dependency. The small internal byte/string helpers (`BytesToString`/`StringToBytes`/`BytesEqual`/`SliceBytes`/`PushBytes`) therefore remain local for now and are documented to switch to the registry `bytes` package after its release.
 - **Frame size cap**: inbound frames are validated against the negotiated `frameMax` (normalized to `[MIN_FRAME_MAX, MAX_FRAME_MAX]`, with `0` mapping to `DEFAULT_FRAME_MAX`). A peer declaring a frame larger than that is rejected with an `AmqpError.Protocol` error before the payload is buffered or allocated.
-- **No TLS**: connections are plaintext AMQP only; TLS / `amqps://` is not supported.
 - **No active heartbeat timer**: incoming broker heartbeats receive automatic replies and `SendHeartbeat` can be called manually, but no background timer sends heartbeats during idle periods.
 - **Unbounded inbound body size**: individual frames are bounded by `frameMax`, but reassembled inbound message bodies have no configurable size limit.
+- **TLS timeouts**: read/write timeouts are configured on the underlying socket before the TLS 1.3 handshake; `Transport.SetTimeoutMs` only mutates live plaintext sockets.
 
 ## License
 

@@ -1,10 +1,11 @@
 [package]
 name = "amqp"
-version = "0.1.2"
-lin = ">=0.19.2"
+version = "0.1.3"
+lin = ">=0.20.0"
 entry = "src"
 description = "Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and TCP client with field tables, basic properties, multi-frame bodies, publisher confirms, and consumers."
 description_zh = "纯 Lin 实现的 AMQP 0-9-1（RabbitMQ）线协议编解码器与 TCP 客户端，支持字段表、BasicProperties、多帧消息体、发布者确认与消费者。"
 license = "Apache-2.0"
 
 [dependencies]
+"lin-community/tls" = ">=0.1.9"

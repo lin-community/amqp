@@ -1,5 +1,5 @@
 //! High-level pure-Lin AMQP 0-9-1 (RabbitMQ) client (`AmqpConn` and `AmqpChannel`)
-//! built on `std.net.TcpStream`.
+//! built on the plaintext/TLS `Transport` layer.
 //!
 //! Available on all targets with `BuildTarget.HAS_NET`.
 
@@ -74,7 +74,7 @@ struct ChannelFrameQueue {
 }
 
 struct AmqpConnState {
-	stream: net.TcpStream
+	stream: Transport
 	readBuf: List[U8]
 	readPos: I64
 	config: AmqpConfig
@@ -166,13 +166,13 @@ fun SliceList[T](src: List[T], start: I64, end: I64) -> List[T] {
 	out
 }
 
-fun SendAllBytes(stream: net.TcpStream, bytes: List[U8]) -> Unit ! AmqpError {
+fun SendAllBytes(stream: Transport, bytes: List[U8]) -> Unit ! AmqpError {
 	let total = bytes.Len()
 	if total == 0 { return .Ok(.()) }
-	let data = String.FromBytes(bytes)
-	match stream.SendAll(data) {
+	var s = stream
+	match s.WriteBytes(bytes) {
 		.Ok(_) => .Ok(.())
-		.Err(e) => .Err(AmqpError.Client("amqp: tcp send failed: " + e))
+		.Err(e) => .Err(AmqpError.Client("amqp: tcp send failed: " + e.ToString()))
 	}
 }
 
@@ -212,16 +212,14 @@ fun ReadOneFrameFromWire(conn: ^AmqpConnState) -> Frame ! AmqpError {
 			CompactReadBuf(conn)
 			return .Ok(pair.0)
 		}
-		let chunk = match (*conn).stream.Recv(65536) {
-			.Ok(s) => s
-			.Err(e) => return .Err(AmqpError.Client("amqp: tcp recv failed: " + e))
+		let got = match (*conn).stream.ReadInto((*conn).readBuf, 65536) {
+			.Ok(n) => n
+			.Err(e) => return .Err(AmqpError.Client("amqp: tcp recv failed: " + e.ToString()))
 		}
-		if chunk.Len() == 0 {
+		if got == 0 {
 			(*conn).closed = true
 			return .Err(AmqpError.Client("amqp: connection closed by peer"))
 		}
-		(*conn).readBuf.Reserve(chunk.Len())
-		AppendStringBytes((*conn).readBuf, chunk)
 	}
 	.Err(AmqpError.Client("amqp: connection closed"))
 }
@@ -477,28 +475,13 @@ pub struct AmqpConn {
 def AmqpConn {
 	// --- High-Level Connection (`AmqpConn`) ---
 
-	/// A live AMQP 0-9-1 client connection over `std.net.TcpStream`.
+	/// A live AMQP 0-9-1 client connection over a plaintext or TLS 1.3 transport.
 
 	/// Connects to an AMQP 0-9-1 broker using `config` and completes the full
 	/// `Start` / `StartOk` (SASL PLAIN) / `Tune` / `TuneOk` / `Open` / `OpenOk` handshake.
 	pub fun Connect(config: AmqpConfig) -> AmqpConn ! AmqpError {
-		let ip = match net.ResolveHost(config.host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "': " + e))
-		}
-		var stream = match net.TcpStream.Connect(ip, config.port) {
-			.Ok(s) => s
-			.Err(e) => return .Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
-		}
-		_ = stream.SetNoDelay(true)
-		if config.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(config.readTimeoutMs)
-		}
-		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
-		if writeTimeout > 0 {
-			stream.SetWriteTimeoutMs(writeTimeout)
-		}
-		AmqpConn.FromStream(stream, config)
+		let transport = try ConnectTransport(config)
+		AmqpConn.FromTransport(transport, config)
 	}
 
 	/// Parses an AMQP URI (`amqp://user:pass@host:5672/vhost`) and connects to the broker.
@@ -508,10 +491,16 @@ def AmqpConn {
 		AmqpConn.Connect(cfg)
 	}
 
-	/// Runs the AMQP 0-9-1 connection handshake over an already-connected `TcpStream`.
+	/// Runs the AMQP 0-9-1 connection handshake over an already-connected plaintext `TcpStream`.
 
 	pub fun FromStream(stream: net.TcpStream, config: AmqpConfig) -> AmqpConn ! AmqpError {
-		_ = stream.SetNoDelay(true)
+		AmqpConn.FromTransport(.Plain(stream), config)
+	}
+
+	/// Runs the AMQP 0-9-1 connection handshake over an established `Transport`
+	/// (plaintext or TLS 1.3). Used for pre-negotiated TLS streams.
+
+	pub fun FromTransport(stream: Transport, config: AmqpConfig) -> AmqpConn ! AmqpError {
 		let emptyBuf: List[U8] = []
 		let emptyQueues: List[ChannelFrameQueue] = []
 		let emptyChannels: Set[I64] = []

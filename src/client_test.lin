@@ -7,6 +7,7 @@ import std.net
 import std.os
 import std.testing
 import std.time
+import tls
 
 struct MockStoredMsg {
 	exchange: String
@@ -17,16 +18,16 @@ struct MockStoredMsg {
 }
 
 fun TestLoopbackPair() -> struct(net.TcpStream, net.TcpStream) ! String {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
-		.Err(e) => return .Err("listen failed: " + e)
+		.Err(e) => return .Err("listen failed: " + e.ToString())
 	}
-	let port = listener.Port()
-	let client = match net.TcpStream.Connect("127.0.0.1", port) {
+	let port = listener.Port() as I64
+	let client = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
 		.Ok(s) => s
 		.Err(e) => {
 			listener.Close()
-			return .Err("connect failed: " + e)
+			return .Err("connect failed: " + e.ToString())
 		}
 	}
 	let server = match listener.Accept() {
@@ -35,7 +36,7 @@ fun TestLoopbackPair() -> struct(net.TcpStream, net.TcpStream) ! String {
 			listener.Close()
 			var c = client
 			c.Close()
-			return .Err("accept failed: " + e)
+			return .Err("accept failed: " + e.ToString())
 		}
 	}
 	listener.Close()
@@ -47,7 +48,7 @@ fun TestConnState(stream: net.TcpStream) -> ^AmqpConnState {
 	let emptyQueues: List[ChannelFrameQueue] = []
 	let emptyChannels: Set[I64] = []
 	box AmqpConnState{
-		stream: stream
+		stream: Transport.Plain(stream)
 		readBuf: emptyBuf
 		readPos: 0
 		config: AmqpConfig.Default()
@@ -76,16 +77,11 @@ fun TestPatternBytes(n: I64, seed: I64) -> List[U8] {
 
 // --- In-Process Loopback Mock AMQP 0-9-1 Broker ---
 
-fun MockReadExact(stream: net.TcpStream, buf: List[U8], need: I64) -> Bool {
+fun MockReadExact(var stream: Transport, buf: List[U8], need: I64) -> Bool {
 	for buf.Len() < need {
-		match stream.Recv(65536) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 { return false }
-				var i: I64 = 0
-				for i < chunk.Len() {
-					buf.Push(chunk.ByteAt(i))
-					i += 1
-				}
+		match stream.ReadInto(buf, 65536) {
+			.Ok(got) => {
+				if got == 0 { return false }
 			}
 			.Err(_) => return false
 		}
@@ -99,7 +95,7 @@ fun MockConsume(buf: List[U8], count: I64) {
 	PushBytes(buf, rem)
 }
 
-fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
+fun MockReadFrame(var stream: Transport, buf: List[U8]) -> ?Frame {
 	for {
 		match DecodeFrame(buf, 0) {
 			.Ok(.Some(pair)) => {
@@ -107,14 +103,9 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
 				return .Some(pair.0)
 			}
 			.Ok(.None) => {
-				match stream.Recv(65536) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .None }
-						var i: I64 = 0
-						for i < chunk.Len() {
-							buf.Push(chunk.ByteAt(i))
-							i += 1
-						}
+				match stream.ReadInto(buf, 65536) {
+					.Ok(got) => {
+						if got == 0 { return .None }
 					}
 					.Err(_) => return .None
 				}
@@ -125,13 +116,13 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?Frame {
 	.None
 }
 
-fun MockSendMethod(stream: net.TcpStream, ch: U16, m: AmqpMethod) {
+fun MockSendMethod(var stream: Transport, ch: U16, m: AmqpMethod) {
 	if let .Ok(f) = EncodeMethodFrame(ch, m) {
 		_ = SendAllBytes(stream, EncodeFrame(f))
 	}
 }
 
-fun MockSendContent(stream: net.TcpStream, ch: U16, props: BasicProperties, body: List[U8], frameMax: U32) {
+fun MockSendContent(var stream: Transport, ch: U16, props: BasicProperties, body: List[U8], frameMax: U32) {
 	if let .Ok(hp) = EncodeContentHeader(CLASS_BASIC, body.Len() as U64, props) {
 		_ = SendAllBytes(stream, EncodeFrame(Frame{ frameType: .Header; channel: ch; payload: hp }))
 	}
@@ -143,8 +134,8 @@ fun MockSendContent(stream: net.TcpStream, ch: U16, props: BasicProperties, body
 	}
 }
 
-fun MockReadContent(stream: net.TcpStream, buf: List[U8]) -> ?struct(BasicProperties, List[U8]) {
-	let hf = match MockReadFrame(stream, buf) {
+fun MockReadContent(var stream: Transport, buf: List[U8]) -> ?struct(BasicProperties, List[U8]) {
+	let hf = match MockReadFrame(var stream, buf) {
 		.Some(f) => f
 		.None => return .None
 	}
@@ -156,7 +147,7 @@ fun MockReadContent(stream: net.TcpStream, buf: List[U8]) -> ?struct(BasicProper
 	let body: List[U8] = []
 	let expected = hdr.bodySize as I64
 	for body.Len() < expected {
-		let bf = match MockReadFrame(stream, buf) {
+		let bf = match MockReadFrame(var stream, buf) {
 			.Some(f) => f
 			.None => return .None
 		}
@@ -166,12 +157,12 @@ fun MockReadContent(stream: net.TcpStream, buf: List[U8]) -> ?struct(BasicProper
 	.Some(.(hdr.properties, body))
 }
 
-fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPass: String, serverFrameMax: U32, nackRoutingKey: String) {
+fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: String, serverFrameMax: U32, nackRoutingKey: String) {
 	defer {
 		stream.Close()
 	}
 	let buf: List[U8] = []
-	if !MockReadExact(stream, buf, 8) { return }
+	if !MockReadExact(var stream, buf, 8) { return }
 	if !ValidateProtocolHeader(buf) { return }
 	MockConsume(buf, 8)
 
@@ -179,7 +170,7 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	var sp = FieldTable.New()
 	sp.Set("product", .LongString("MockRabbitMQ"))
 	sp.Set("version", .LongString("0.9.1-mock"))
-	MockSendMethod(stream, 0 as U16, .ConnectionStart(ConnectionStartArgs{
+	MockSendMethod(var stream, 0 as U16, .ConnectionStart(ConnectionStartArgs{
 		versionMajor: 0 as U8
 		versionMinor: 9 as U8
 		serverProperties: sp
@@ -188,7 +179,7 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	}))
 
 	// Expect Connection.StartOk.
-	let f1 = match MockReadFrame(stream, buf) {
+	let f1 = match MockReadFrame(var stream, buf) {
 		.Some(f) => f
 		.None => return
 	}
@@ -199,13 +190,13 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	match m1 {
 		.ConnectionStartOk(a) => {
 			if a.mechanism != "PLAIN" || a.response != EncodePlainSaslResponse(expectedUser, expectedPass) {
-				MockSendMethod(stream, 0 as U16, .ConnectionClose(ConnectionCloseArgs{
+				MockSendMethod(var stream, 0 as U16, .ConnectionClose(ConnectionCloseArgs{
 					replyCode: REPLY_ACCESS_REFUSED
 					replyText: "ACCESS_REFUSED - Login failed"
 					classId: CLASS_CONNECTION
 					methodId: METHOD_CONNECTION_START_OK
 				}))
-				_ = MockReadFrame(stream, buf)
+				_ = MockReadFrame(var stream, buf)
 				return
 			}
 		}
@@ -213,14 +204,14 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	}
 
 	// Send Connection.Tune and expect TuneOk + Open.
-	MockSendMethod(stream, 0 as U16, .ConnectionTune(ConnectionTuneArgs{
+	MockSendMethod(var stream, 0 as U16, .ConnectionTune(ConnectionTuneArgs{
 		channelMax: 16 as U16
 		frameMax: serverFrameMax
 		heartbeat: 30 as U16
 	}))
 
 	var negFrameMax = serverFrameMax
-	let f2 = match MockReadFrame(stream, buf) {
+	let f2 = match MockReadFrame(var stream, buf) {
 		.Some(f) => f
 		.None => return
 	}
@@ -232,13 +223,13 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 		return
 	}
 
-	let f3 = match MockReadFrame(stream, buf) {
+	let f3 = match MockReadFrame(var stream, buf) {
 		.Some(f) => f
 		.None => return
 	}
 
 	if let .Ok(.ConnectionOpen(_)) = DecodeMethod(f3.payload) {
-		MockSendMethod(stream, 0 as U16, .ConnectionOpenOk(ConnectionOpenOkArgs{ reserved1: "" }))
+		MockSendMethod(var stream, 0 as U16, .ConnectionOpenOk(ConnectionOpenOkArgs{ reserved1: "" }))
 	} else {
 		return
 	}
@@ -253,7 +244,7 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 	var consumerCh: U16 = 0 as U16
 
 	for {
-		let frame = match MockReadFrame(stream, buf) {
+		let frame = match MockReadFrame(var stream, buf) {
 			.Some(f) => f
 			.None => return
 		}
@@ -266,66 +257,66 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 		let ch = frame.channel
 		match method {
 			.ConnectionClose(_) => {
-				MockSendMethod(stream, 0 as U16, .ConnectionCloseOk)
+				MockSendMethod(var stream, 0 as U16, .ConnectionCloseOk)
 				return
 			}
 			.ChannelOpen(_) => {
 				// Inject a server Heartbeat before Channel.OpenOk to exercise client heartbeat handling!
 				_ = SendAllBytes(stream, EncodeHeartbeatFrame())
-				MockSendMethod(stream, ch, .ChannelOpenOk(ChannelOpenOkArgs{ reserved1: "" }))
+				MockSendMethod(var stream, ch, .ChannelOpenOk(ChannelOpenOkArgs{ reserved1: "" }))
 			}
 			.ChannelClose(_) => {
-				MockSendMethod(stream, ch, .ChannelCloseOk)
+				MockSendMethod(var stream, ch, .ChannelCloseOk)
 			}
 			.ExchangeDeclare(_) => {
-				MockSendMethod(stream, ch, .ExchangeDeclareOk)
+				MockSendMethod(var stream, ch, .ExchangeDeclareOk)
 			}
 			.ExchangeDelete(_) => {
-				MockSendMethod(stream, ch, .ExchangeDeleteOk)
+				MockSendMethod(var stream, ch, .ExchangeDeleteOk)
 			}
 			.QueueDeclare(a) => {
 				let qname = if a.queue == "" { "amq.gen-mock-1" } else { a.queue }
-				MockSendMethod(stream, ch, .QueueDeclareOk(QueueDeclareOkArgs{
+				MockSendMethod(var stream, ch, .QueueDeclareOk(QueueDeclareOkArgs{
 					queue: qname
 					messageCount: queueMsgs.Len() as U32
 					consumerCount: if activeConsumerTag == "" { 0 as U32 } else { 1 as U32 }
 				}))
 			}
 			.QueueBind(_) => {
-				MockSendMethod(stream, ch, .QueueBindOk)
+				MockSendMethod(var stream, ch, .QueueBindOk)
 			}
 			.QueueUnbind(_) => {
-				MockSendMethod(stream, ch, .QueueUnbindOk)
+				MockSendMethod(var stream, ch, .QueueUnbindOk)
 			}
 			.QueuePurge(_) => {
 				let cnt = queueMsgs.Len() as U32
 				queueMsgs.Clear()
-				MockSendMethod(stream, ch, .QueuePurgeOk(QueuePurgeOkArgs{ messageCount: cnt }))
+				MockSendMethod(var stream, ch, .QueuePurgeOk(QueuePurgeOkArgs{ messageCount: cnt }))
 			}
 			.QueueDelete(_) => {
 				let cnt = queueMsgs.Len() as U32
 				queueMsgs.Clear()
-				MockSendMethod(stream, ch, .QueueDeleteOk(QueueDeleteOkArgs{ messageCount: cnt }))
+				MockSendMethod(var stream, ch, .QueueDeleteOk(QueueDeleteOkArgs{ messageCount: cnt }))
 			}
 			.BasicQos(_) => {
-				MockSendMethod(stream, ch, .BasicQosOk)
+				MockSendMethod(var stream, ch, .BasicQosOk)
 			}
 			.ConfirmSelect(_) => {
 				confirmMode = true
-				MockSendMethod(stream, ch, .ConfirmSelectOk)
+				MockSendMethod(var stream, ch, .ConfirmSelectOk)
 			}
 			.BasicPublish(a) => {
-				let content = match MockReadContent(stream, buf) {
+				let content = match MockReadContent(var stream, buf) {
 					.Some(c) => c
 					.None => return
 				}
 				if confirmMode {
 					pubSeq = pubSeq + 1 as U64
 					if nackRoutingKey != "" && a.routingKey == nackRoutingKey {
-						MockSendMethod(stream, ch, .BasicNack(BasicNackArgs{ deliveryTag: pubSeq; multiple: false; requeue: false }))
+						MockSendMethod(var stream, ch, .BasicNack(BasicNackArgs{ deliveryTag: pubSeq; multiple: false; requeue: false }))
 						continue
 					}
-					MockSendMethod(stream, ch, .BasicAck(BasicAckArgs{ deliveryTag: pubSeq; multiple: false }))
+					MockSendMethod(var stream, ch, .BasicAck(BasicAckArgs{ deliveryTag: pubSeq; multiple: false }))
 				}
 				let msg = MockStoredMsg{
 					exchange: a.exchange
@@ -337,21 +328,21 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 				if activeConsumerTag != "" {
 					deliveryTag = deliveryTag + 1 as U64
 					inFlight.Push(msg)
-					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+					MockSendMethod(var stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
 						consumerTag: activeConsumerTag
 						deliveryTag: deliveryTag
 						redelivered: msg.redelivered
 						exchange: msg.exchange
 						routingKey: msg.routingKey
 					}))
-					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+					MockSendContent(var stream, consumerCh, msg.props, msg.body, negFrameMax)
 				} else {
 					queueMsgs.Push(msg)
 				}
 			}
 			.BasicGet(_) => {
 				if queueMsgs.Len() == 0 {
-					MockSendMethod(stream, ch, .BasicGetEmpty(BasicGetEmptyArgs{ clusterId: "" }))
+					MockSendMethod(var stream, ch, .BasicGetEmpty(BasicGetEmptyArgs{ clusterId: "" }))
 				} else {
 					let msg = queueMsgs[0]
 					let rest: List[MockStoredMsg] = []
@@ -368,41 +359,41 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 					}
 					deliveryTag = deliveryTag + 1 as U64
 					inFlight.Push(msg)
-					MockSendMethod(stream, ch, .BasicGetOk(BasicGetOkArgs{
+					MockSendMethod(var stream, ch, .BasicGetOk(BasicGetOkArgs{
 						deliveryTag: deliveryTag
 						redelivered: msg.redelivered
 						exchange: msg.exchange
 						routingKey: msg.routingKey
 						messageCount: queueMsgs.Len() as U32
 					}))
-					MockSendContent(stream, ch, msg.props, msg.body, negFrameMax)
+					MockSendContent(var stream, ch, msg.props, msg.body, negFrameMax)
 				}
 			}
 			.BasicConsume(a) => {
 				activeConsumerTag = if a.consumerTag == "" { "ctag-mock-1" } else { a.consumerTag }
 				consumerCh = ch
-				MockSendMethod(stream, ch, .BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: activeConsumerTag }))
+				MockSendMethod(var stream, ch, .BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: activeConsumerTag }))
 				// Immediately deliver any queued messages.
 				var qi: I64 = 0
 				for qi < queueMsgs.Len() {
 					let msg = queueMsgs[qi]
 					deliveryTag = deliveryTag + 1 as U64
 					inFlight.Push(msg)
-					MockSendMethod(stream, ch, .BasicDeliver(BasicDeliverArgs{
+					MockSendMethod(var stream, ch, .BasicDeliver(BasicDeliverArgs{
 						consumerTag: activeConsumerTag
 						deliveryTag: deliveryTag
 						redelivered: msg.redelivered
 						exchange: msg.exchange
 						routingKey: msg.routingKey
 					}))
-					MockSendContent(stream, ch, msg.props, msg.body, negFrameMax)
+					MockSendContent(var stream, ch, msg.props, msg.body, negFrameMax)
 					qi += 1
 				}
 				queueMsgs.Clear()
 			}
 			.BasicCancel(a) => {
 				activeConsumerTag = ""
-				MockSendMethod(stream, ch, .BasicCancelOk(BasicCancelOkArgs{ consumerTag: a.consumerTag }))
+				MockSendMethod(var stream, ch, .BasicCancelOk(BasicCancelOkArgs{ consumerTag: a.consumerTag }))
 			}
 			.BasicAck(_) => {
 				if inFlight.Len() > 0 {
@@ -414,14 +405,14 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 					var msg = inFlight[0]
 					msg.redelivered = true
 					deliveryTag = deliveryTag + 1 as U64
-					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+					MockSendMethod(var stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
 						consumerTag: activeConsumerTag
 						deliveryTag: deliveryTag
 						redelivered: true
 						exchange: msg.exchange
 						routingKey: msg.routingKey
 					}))
-					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+					MockSendContent(var stream, consumerCh, msg.props, msg.body, negFrameMax)
 				}
 			}
 			.BasicReject(a) => {
@@ -429,14 +420,14 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 					var msg = inFlight[0]
 					msg.redelivered = true
 					deliveryTag = deliveryTag + 1 as U64
-					MockSendMethod(stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
+					MockSendMethod(var stream, consumerCh, .BasicDeliver(BasicDeliverArgs{
 						consumerTag: activeConsumerTag
 						deliveryTag: deliveryTag
 						redelivered: true
 						exchange: msg.exchange
 						routingKey: msg.routingKey
 					}))
-					MockSendContent(stream, consumerCh, msg.props, msg.body, negFrameMax)
+					MockSendContent(var stream, consumerCh, msg.props, msg.body, negFrameMax)
 				}
 			}
 			_ => {}
@@ -446,24 +437,26 @@ fun MockServeBroker(var stream: net.TcpStream, expectedUser: String, expectedPas
 
 @Test
 fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	// Accept 2 connections: 1 auth failure, 1 full workflow session.
 	let srvTask = spawn {
 		if let .Ok(s1) = listener.Accept() {
 			var st1 = s1
-			MockServeBroker(var st1, "guest", "secret", 4096 as U32, "trigger.nack")
+			var tr1 = Transport.Plain(st1)
+			MockServeBroker(var tr1, "guest", "secret", 4096 as U32, "trigger.nack")
 		}
 		if let .Ok(s2) = listener.Accept() {
 			var st2 = s2
-			MockServeBroker(var st2, "guest", "secret", 4096 as U32, "trigger.nack")
+			var tr2 = Transport.Plain(st2)
+			MockServeBroker(var tr2, "guest", "secret", 4096 as U32, "trigger.nack")
 		}
 		0
 	}
@@ -667,24 +660,25 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 
 @Test
 fun TestInboundRejectsFrameExceedingNegotiatedFrameMax(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var st = s
 			let hdr: List[U8] = []
-			if MockReadExact(st, hdr, 8) {
+			var trRead = Transport.Plain(st)
+			if MockReadExact(var trRead, hdr, 8) {
 				if ValidateProtocolHeader(hdr) {
 					// Declare a 5000-byte payload (5008-byte frame), exceeding negotiated frame_max=4096.
 					let oversized: List[U8] = []
 					PushFrameHeader(oversized, .Method, 0 as U16, 5000)
-					_ = SendAllBytes(st, oversized)
+					_ = SendAllBytes(Transport.Plain(st), oversized)
 				}
 			}
 			st.Close()
@@ -727,16 +721,16 @@ fun TestFragmentedAndLargeFrameWireRead(t: ^testing.Test) {
 	let srvTask = spawn {
 		var out = serverStream
 		// Deliver header bytes in separate fragments so the decoder sees partial frames.
-		_ = SendAllBytes(out, SliceBytes(smallWire, 0, 3))
+		_ = SendAllBytes(Transport.Plain(out), SliceBytes(smallWire, 0, 3))
 		time.SleepMillis(2)
-		_ = SendAllBytes(out, SliceBytes(smallWire, 3, 8))
+		_ = SendAllBytes(Transport.Plain(out), SliceBytes(smallWire, 3, 8))
 		time.SleepMillis(2)
-		_ = SendAllBytes(out, SliceBytes(smallWire, 8, smallWire.Len()))
+		_ = SendAllBytes(Transport.Plain(out), SliceBytes(smallWire, 8, smallWire.Len()))
 		// Send two adjacent large frames to exercise read-buffer compaction with a remainder.
 		let combined: List[U8] = List[U8].WithCapacity(big1Wire.Len() + big2Wire.Len())
 		combined.AppendSlice(big1Wire[0..big1Wire.Len()])
 		combined.AppendSlice(big2Wire[0..big2Wire.Len()])
-		_ = SendAllBytes(out, combined)
+		_ = SendAllBytes(Transport.Plain(out), combined)
 		out.Close()
 		0
 	}
@@ -1159,18 +1153,19 @@ fun TestCloseWithReplySendFailureReleasesChannelId(t: ^testing.Test) {
 @When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var st = s
-			MockServeBroker(var st, "guest", "secret", 4096 as U32, "")
+			var tr = Transport.Plain(st)
+			MockServeBroker(var tr, "guest", "secret", 4096 as U32, "")
 		}
 		0
 	}
@@ -1710,18 +1705,19 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var st = s
-			MockServeBroker(var st, "guest", "secret", 131072 as U32, "")
+			var tr = Transport.Plain(st)
+			MockServeBroker(var tr, "guest", "secret", 131072 as U32, "")
 		}
 		0
 	}
@@ -1866,4 +1862,252 @@ fun BenchAmqpFieldTableEncodeDecode(b: ^testing.Bench) {
 			.Err(_) => {}
 		}
 	})
+}
+
+// --- RW-3: TLS 1.3 loopback, certificate/hostname rejection, and no plaintext downgrade ---
+
+fun TlsTestServerConfig(t: ^testing.Test) -> ?tls.TlsServerConfig {
+	match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => .Some(c)
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			.None
+		}
+	}
+}
+
+fun ServeTlsMockBroker(listener: net.TcpListener, srvCfg: tls.TlsServerConfig) {
+	if let .Ok(tcp) = listener.Accept() {
+		var t = tcp
+		match tls.TlsServer.Accept(t, srvCfg) {
+			.Ok(tlsStream) => {
+				var tr = Transport.Tls(tlsStream)
+				MockServeBroker(var tr, "guest", "secret", 4096 as U32, "")
+			}
+			.Err(_) => {
+				t.Close()
+			}
+		}
+	}
+}
+
+@Test
+fun TestTlsLoopbackEd25519HandshakeChannelQueueRoundtrip(t: ^testing.Test) {
+	var srvCfg = match TlsTestServerConfig(t) {
+		.Some(c) => c
+		.None => return
+	}
+	srvCfg.enablePostQuantum = false
+	let pem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		ServeTlsMockBroker(listener, srvCfg)
+		true
+	}
+
+	var cfg = AmqpConfig.New("127.0.0.1", port, "guest", "secret", "/")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = pem
+	cfg.readTimeoutMs = 10000
+	cfg.writeTimeoutMs = 10000
+	let conn = match AmqpConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS connect failed: " + e.ToString())
+			listener.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	let ch = match conn.OpenChannel() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS OpenChannel failed: " + e.ToString())
+			_ = conn.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	let qi = match ch.QueueDeclare("tls.q", false, false, false, false, FieldTable.New()) {
+		.Ok(q) => q
+		.Err(e) => {
+			t.Fail("TLS QueueDeclare failed: " + e.ToString())
+			_ = conn.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			return
+		}
+	}
+	t.Equal(qi.name, "tls.q")
+	let body = StringToBytes("secure-amqp-tls13-payload")
+	let props = BasicProperties.Empty().WithContentType("text/plain").WithMessageId("tls-1")
+	if let .Err(e) = ch.Publish("", "tls.q", false, false, props, body) {
+		t.Fail("TLS Publish failed: " + e.ToString())
+	}
+	let ctag = match ch.BasicConsume("tls.q", "ctag-tls", false, false, false, FieldTable.New()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS BasicConsume failed: " + e.ToString())
+			""
+		}
+	}
+	t.Equal(ctag, "ctag-tls")
+	match ch.NextDelivery() {
+		.Ok(msg) => {
+			t.Assert(BytesEqual(msg.body, body), "TLS delivered body mismatch")
+			t.Equal(msg.routingKey, "tls.q")
+			if let .Err(e) = ch.Ack(msg.deliveryTag, false) {
+				t.Fail("TLS Ack failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("TLS NextDelivery failed: " + e.ToString())
+	}
+	_ = ch.BasicCancel(ctag)
+	_ = ch.Close()
+	_ = conn.Close()
+	listener.Close()
+	t.Assert(srvTask.Join(), "TLS mock broker task failed")
+}
+
+@Test
+fun TestTlsRejectsHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match TlsTestServerConfig(t) {
+		.Some(c) => c
+		.None => return
+	}
+	srvCfg.enablePostQuantum = false
+	let pem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		if let .Ok(tcp) = listener.Accept() {
+			var s = tcp
+			match tls.TlsServer.Accept(s, srvCfg) {
+				.Ok(ts) => {
+					var tlsStream = ts
+					tlsStream.Close()
+				}
+				.Err(_) => s.Close()
+			}
+		}
+		true
+	}
+	var cfg = AmqpConfig.New("127.0.0.1", port, "guest", "secret", "/")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = pem
+	cfg.serverName = "wrong-host.example.invalid"
+	cfg.readTimeoutMs = 5000
+	cfg.writeTimeoutMs = 5000
+	match AmqpConn.Connect(cfg) {
+		.Ok(c) => {
+			_ = c.Close()
+			t.Fail("TLS hostname mismatch must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "hostname mismatch should surface as client transport error")
+		}
+	}
+	listener.Close()
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
+	var srvCfg = match TlsTestServerConfig(t) {
+		.Some(c) => c
+		.None => return
+	}
+	srvCfg.enablePostQuantum = false
+	var otherCfg = match TlsTestServerConfig(t) {
+		.Some(c) => c
+		.None => return
+	}
+	let wrongPem = tls.EncodePemBlock("CERTIFICATE", otherCfg.certChainDer[0])
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		if let .Ok(tcp) = listener.Accept() {
+			var s = tcp
+			match tls.TlsServer.Accept(s, srvCfg) {
+				.Ok(ts) => {
+					var tlsStream = ts
+					tlsStream.Close()
+				}
+				.Err(_) => s.Close()
+			}
+		}
+		true
+	}
+	var cfg = AmqpConfig.New("127.0.0.1", port, "guest", "secret", "/")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = wrongPem
+	cfg.readTimeoutMs = 5000
+	cfg.writeTimeoutMs = 5000
+	match AmqpConn.Connect(cfg) {
+		.Ok(c) => {
+			_ = c.Close()
+			t.Fail("TLS connection verified against wrong root CA must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "untrusted certificate should surface as client transport error")
+		}
+	}
+	listener.Close()
+	_ = srvTask.Join()
+}
+
+@Test
+fun TestTlsRefusesPlaintextDowngrade(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		if let .Ok(tcp) = listener.Accept() {
+			var s = tcp
+			let buf: List[U8] = []
+			_ = s.Read(buf, 8)
+			s.Close()
+		}
+		true
+	}
+	var cfg = AmqpConfig.New("127.0.0.1", port, "guest", "secret", "/")
+	cfg.tlsEnabled = true
+	cfg.readTimeoutMs = 5000
+	cfg.writeTimeoutMs = 5000
+	match AmqpConn.Connect(cfg) {
+		.Ok(c) => {
+			_ = c.Close()
+			t.Fail("TLS connect to a plaintext server must fail, never downgrade")
+		}
+		.Err(e) => {
+			t.Assert(e.kind == .Client, "plaintext downgrade attempt should surface as client transport error")
+		}
+	}
+	listener.Close()
+	_ = srvTask.Join()
 }

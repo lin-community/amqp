@@ -1,0 +1,224 @@
+//! Unified plaintext / TLS 1.3 transport layer (`Transport`) for AMQP 0-9-1.
+//!
+//! Wraps either a raw `std.net.TcpStream` or a verified `tls.TlsStream` so the
+//! protocol client never branches on transport details. TLS is always verified
+//! against system roots (or the configured `rootCaPem`) and the configured
+//! `serverName`/`host`; handshake failures are surfaced as errors and never
+//! downgrade to plaintext.
+
+import std.io
+import std.net
+import std.time
+import tls
+
+/// Active AMQP wire transport: plaintext TCP or TLS 1.3 over TCP.
+pub enum Transport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+def Transport {
+	/// Reads up to `max` bytes, appending them to `buf` (zero-copy direct append on plaintext).
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "amqp: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				match tcp.Read(buf, max) {
+					.Ok(n) => .Ok(n)
+					.Err(e) => .Err(e)
+				}
+			}
+			.Tls(s) => {
+				var tlsStream = s
+				match tlsStream.Read(max) {
+					.Ok(chunk) => {
+						*self = Transport.Tls(tlsStream)
+						if chunk.Len() == 0 { return .Ok(0) }
+						buf.AppendSlice(chunk.AsSlice())
+						.Ok(chunk.Len())
+					}
+					.Err(msg) => {
+						*self = Transport.Tls(tlsStream)
+						.Err(io.IoError.New(.Other, msg))
+					}
+				}
+			}
+		}
+	}
+
+	/// Writes all bytes of `data`, looping over partial zero-copy writes.
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				var pos: I64 = 0
+				for pos < data.Len() {
+					let chunk = data[pos..data.Len()]
+					match tcp.Write(chunk) {
+						.Ok(n) => {
+							if n <= 0 {
+								return .Err(io.IoError.New(.WriteZero, "amqp: tcp write returned 0 bytes"))
+							}
+							pos += n
+						}
+						.Err(e) => return .Err(e)
+					}
+				}
+				.Ok(.())
+			}
+			.Tls(s) => {
+				var tlsStream = s
+				let tmp: List[U8] = List[U8].WithCapacity(data.Len())
+				tmp.AppendSlice(data)
+				match tlsStream.WriteAll(tmp) {
+					.Ok(_) => {
+						*self = Transport.Tls(tlsStream)
+						.Ok(.())
+					}
+					.Err(msg) => {
+						*self = Transport.Tls(tlsStream)
+						.Err(io.IoError.New(.Other, msg))
+					}
+				}
+			}
+		}
+	}
+
+	/// Sends an owned `List[U8]` wire buffer using zero-copy `io.WriteAll` on plaintext.
+	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				let res = io.WriteAll[net.TcpStream](var tcp, data.AsSlice())
+				*self = Transport.Plain(tcp)
+				res
+			}
+			.Tls(s) => {
+				var tlsStream = s
+				match tlsStream.WriteAll(data) {
+					.Ok(_) => {
+						*self = Transport.Tls(tlsStream)
+						.Ok(.())
+					}
+					.Err(msg) => {
+						*self = Transport.Tls(tlsStream)
+						.Err(io.IoError.New(.Other, msg))
+					}
+				}
+			}
+		}
+	}
+
+	/// Sets socket read/write timeouts in milliseconds on plaintext transports.
+	/// TLS transports apply timeouts to the underlying socket during handshake.
+	pub fun SetTimeoutMs(var self, readTimeoutMs: I64, writeTimeoutMs: I64) {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				if readTimeoutMs > 0 {
+					tcp.SetReadTimeout(time.Duration.FromMillis(readTimeoutMs))
+				}
+				if writeTimeoutMs > 0 {
+					tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeoutMs))
+				}
+			}
+			.Tls(_) => {}
+		}
+	}
+
+	/// Returns `true` when this transport is encrypted with TLS.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Plain(_) => false
+			.Tls(_) => true
+		}
+	}
+
+	/// Closes the underlying stream (idempotent).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.Close()
+			}
+			.Tls(s) => {
+				var tlsStream = s
+				tlsStream.Close()
+				*self = Transport.Tls(tlsStream)
+			}
+		}
+	}
+}
+
+/// Resolves `config.host`, establishes a TCP connection, and performs a verified
+/// TLS 1.3 handshake when `config.tlsEnabled` is set. Never falls back to plaintext.
+pub fun ConnectTransport(config: AmqpConfig) -> Transport ! AmqpError {
+	if config.port <= 0 || config.port > 65535 {
+		return .Err(AmqpError.Client("amqp: invalid port " + I64ToString(config.port)))
+	}
+	let ips = match net.Resolve(config.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "': " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "'"))
+	}
+	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+	let connectTimeout = if config.connectTimeoutMs > 0 { config.connectTimeoutMs } else { 10000 }
+	let opts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(connectTimeout)
+		noDelay: true
+		keepAlive: false
+	}
+	var lastErr = ""
+	for ip in ips {
+		let addr = net.SocketAddr.New(ip, config.port as U16)
+		match net.TcpStream.ConnectWith(addr, opts) {
+			.Ok(s) => {
+				var tcp = s
+				if config.readTimeoutMs > 0 {
+					tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+				}
+				if writeTimeout > 0 {
+					tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
+				}
+				if !config.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+				let verifyName = if config.serverName.Len() > 0 { config.serverName } else { config.host }
+				var tlsCfg = tls.TlsClientConfig.Default()
+				tlsCfg.serverName = verifyName
+				if config.readTimeoutMs > 0 {
+					tlsCfg.readTimeoutMs = config.readTimeoutMs
+				}
+				if writeTimeout > 0 {
+					tlsCfg.writeTimeoutMs = writeTimeout
+				}
+				if config.rootCaPem.Len() > 0 {
+					match tlsCfg.AddRootCaPem(config.rootCaPem) {
+						.Ok(_) => {}
+						.Err(e) => {
+							tcp.Close()
+							return .Err(AmqpError.Client("amqp: invalid root CA PEM: " + e))
+						}
+					}
+				}
+				match tls.TlsClient.Handshake(tcp, verifyName, tlsCfg) {
+					.Ok(tlsStream) => return .Ok(Transport.Tls(tlsStream))
+					.Err(e) => {
+						tcp.Close()
+						return .Err(AmqpError.Client("amqp: TLS handshake failed: " + e))
+					}
+				}
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	.Err(AmqpError.Client("amqp: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + lastErr))
+}
