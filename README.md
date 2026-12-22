@@ -22,7 +22,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 
 ```toml
 [dependencies]
-"lin-community/amqp" = "0.1.3"
+"lin-community/amqp" = "0.1.4"
 ```
 
 ```bash
