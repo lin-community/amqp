@@ -62,7 +62,7 @@ fun BenchMethodAndFieldTableCodec(b: ^testing.Bench) {
 	var tbl = FieldTable.New()
 	var i: I64 = 0
 	for i < 8 {
-		tbl.Set("k" + I64ToString(i), .LongString("value-" + I64ToString(i)))
+		tbl.Set("k" + i.ToString(), .LongString("value-" + i.ToString()))
 		i += 1
 	}
 	let method = AmqpMethod.QueueDeclare(QueueDeclareArgs{

@@ -462,7 +462,7 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	}
 
 	// 1. Auth failure returns AmqpErrorKind.AuthFailed (403).
-	let badUrl = "amqp://guest:wrong@127.0.0.1:" + I64ToString(port) + "/%2F"
+	let badUrl = "amqp://guest:wrong@127.0.0.1:" + port.ToString() + "/%2F"
 	match AmqpConn.ConnectUrl(badUrl) {
 		.Ok(c) => {
 			_ = c.Close()
@@ -475,7 +475,7 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	}
 
 	// 2. Successful connection + negotiated frameMax (4096) + serverProperties.
-	let goodUrl = "amqp://guest:secret@127.0.0.1:" + I64ToString(port) + "/%2F"
+	let goodUrl = "amqp://guest:secret@127.0.0.1:" + port.ToString() + "/%2F"
 	let conn = match AmqpConn.ConnectUrl(goodUrl) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -685,7 +685,7 @@ fun TestInboundRejectsFrameExceedingNegotiatedFrameMax(t: ^testing.Test) {
 		}
 		0
 	}
-	let url = "amqp://guest:guest@127.0.0.1:" + I64ToString(port) + "/%2F?frame_max=4096"
+	let url = "amqp://guest:guest@127.0.0.1:" + port.ToString() + "/%2F?frame_max=4096"
 	match AmqpConn.ConnectUrl(url) {
 		.Ok(c) => {
 			_ = c.Close()
@@ -805,7 +805,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 			exchange: ""
 			routingKey: "rk"
 			properties: BasicProperties.Empty()
-			body: StringToBytes(I64ToString(i + 1))
+			body: StringToBytes((i + 1).ToString())
 			messageCount: 0 as U32
 		})
 		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (i + 1) as U64; ack: true; multiple: false })
@@ -818,7 +818,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let d = match PopQueuedDelivery(ch) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing queued delivery while compacting: " + I64ToString(i + 1))
+				t.Fail("missing queued delivery while compacting: " + (i + 1).ToString())
 				return
 			}
 		}
@@ -826,7 +826,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let c = match TakeQueuedConfirm(ch, (i + 1) as U64) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing queued confirm while compacting: " + I64ToString(i + 1))
+				t.Fail("missing queued confirm while compacting: " + (i + 1).ToString())
 				return
 			}
 		}
@@ -848,7 +848,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 			exchange: ""
 			routingKey: "rk"
 			properties: BasicProperties.Empty()
-			body: StringToBytes(I64ToString(101 + i))
+			body: StringToBytes((101 + i).ToString())
 			messageCount: 0 as U32
 		})
 		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (101 + i) as U64; ack: true; multiple: false })
@@ -859,7 +859,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let d = match PopQueuedDelivery(ch) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing delivery after compaction append at tag " + I64ToString(expectedTag as I64))
+				t.Fail("missing delivery after compaction append at tag " + (expectedTag as I64).ToString())
 				return
 			}
 		}
@@ -867,7 +867,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let c = match TakeQueuedConfirm(ch, expectedTag) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing confirm after compaction append at tag " + I64ToString(expectedTag as I64))
+				t.Fail("missing confirm after compaction append at tag " + (expectedTag as I64).ToString())
 				return
 			}
 		}
@@ -922,7 +922,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		EnqueuePendingFrame(st, Frame{
 			frameType: .Body
 			channel: 7 as U16
-			payload: StringToBytes(I64ToString(i))
+			payload: StringToBytes(i.ToString())
 		})
 		i += 1
 	}
@@ -931,12 +931,12 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let f = match PopPendingFrame(st, 7 as U16) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing pending frame while compacting: " + I64ToString(i))
+				t.Fail("missing pending frame while compacting: " + i.ToString())
 				ForceCloseConn(st)
 				return
 			}
 		}
-		t.Equal(BytesToString(f.payload), I64ToString(i))
+		t.Equal(BytesToString(f.payload), i.ToString())
 		i += 1
 	}
 	t.Equal((*st).pendingQueues[0].frames.Len(), 36)
@@ -946,7 +946,7 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		EnqueuePendingFrame(st, Frame{
 			frameType: .Body
 			channel: 7 as U16
-			payload: StringToBytes(I64ToString(100 + i))
+			payload: StringToBytes((100 + i).ToString())
 		})
 		i += 1
 	}
@@ -955,12 +955,12 @@ fun TestQueueCompactionThresholdsPreserveFIFO(t: ^testing.Test) {
 		let f = match PopPendingFrame(st, 7 as U16) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing pending frame after compaction append at " + I64ToString(expected))
+				t.Fail("missing pending frame after compaction append at " + expected.ToString())
 				ForceCloseConn(st)
 				return
 			}
 		}
-		t.Equal(BytesToString(f.payload), I64ToString(expected))
+		t.Equal(BytesToString(f.payload), expected.ToString())
 		expected += 1
 	}
 	t.Equal((*st).pendingQueues[0].frames.Len(), 0)
@@ -1062,7 +1062,7 @@ fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
 	ReserveChannelId(st, 3 as U16)
 	ReserveChannelId(st, 4 as U16)
 	match AllocateChannelId(st) {
-		.Ok(v) => t.Fail("expected exhaustion error, got channel id " + I64ToString(v as I64))
+		.Ok(v) => t.Fail("expected exhaustion error, got channel id " + (v as I64).ToString())
 		.Err(e) => {
 			t.Assert(e.kind == .Client, "exhaustion error must be a Client error")
 			t.Assert(e.replyText.Contains("no free channel id"), "exhaustion error must explain missing free channel id")
@@ -1080,7 +1080,7 @@ fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
 		cid += 1
 	}
 	match AllocateChannelId(st) {
-		.Ok(v) => t.Fail("expected full-range exhaustion error, got channel id " + I64ToString(v as I64))
+		.Ok(v) => t.Fail("expected full-range exhaustion error, got channel id " + (v as I64).ToString())
 		.Err(e) => {
 			t.Assert(e.kind == .Client, "full-range exhaustion error must be a Client error")
 			t.Assert(e.replyText.Contains("no free channel id"), "full-range exhaustion error must explain missing free channel id")
@@ -1201,7 +1201,7 @@ fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
 			var ok = true
 			var oi: I64 = 0
 			for oi < opsPerTask {
-				let suffix = I64ToString(idx) + "-" + I64ToString(oi)
+				let suffix = idx.ToString() + "-" + oi.ToString()
 				if let .Err(_) = ch.ExchangeDeclare("ex.concurrent." + suffix, "direct", false, true, false, false, FieldTable.New()) {
 					ok = false
 					break
@@ -1667,7 +1667,7 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 			exchange: ""
 			routingKey: "rk"
 			properties: BasicProperties.Empty()
-			body: StringToBytes(I64ToString(i))
+			body: StringToBytes(i.ToString())
 			messageCount: 0 as U32
 		})
 		(*ch).confirms.Push(PublisherConfirm{ deliveryTag: (i + 1) as U64; ack: true; multiple: false })
@@ -1678,7 +1678,7 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 		let c = match TakeQueuedConfirm(ch, (i + 1) as U64) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing confirm for tag " + I64ToString(i + 1))
+				t.Fail("missing confirm for tag " + (i + 1).ToString())
 				return
 			}
 		}
@@ -1686,16 +1686,16 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 		let d = match PopQueuedDelivery(ch) {
 			.Some(v) => v
 			.None => {
-				t.Fail("missing delivery " + I64ToString(i))
+				t.Fail("missing delivery " + i.ToString())
 				return
 			}
 		}
-		t.Equal(d.BodyString(), I64ToString(i))
+		t.Equal(d.BodyString(), i.ToString())
 		i += 1
 	}
 	match PopQueuedDelivery(ch) {
 		.None => {}
-		.Some(_) => t.Fail("deliveries should drain in FIFO order (len=" + I64ToString((*ch).deliveries.Len()) + ", head=" + I64ToString((*ch).deliveryHead) + ")")
+		.Some(_) => t.Fail("deliveries should drain in FIFO order (len=" + (*ch).deliveries.Len().ToString() + ", head=" + (*ch).deliveryHead.ToString() + ")")
 	}
 	match TakeQueuedConfirm(ch, 101 as U64) {
 		.None => {}
@@ -1721,7 +1721,7 @@ fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
 		}
 		0
 	}
-	let url = "amqp://guest:secret@127.0.0.1:" + I64ToString(port) + "/%2F"
+	let url = "amqp://guest:secret@127.0.0.1:" + port.ToString() + "/%2F"
 	let conn = match AmqpConn.ConnectUrl(url) {
 		.Ok(c) => c
 		.Err(e) => {

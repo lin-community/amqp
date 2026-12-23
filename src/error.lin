@@ -108,7 +108,7 @@ def AmqpError {
 		AmqpError{
 			kind: .PublishNack
 			replyCode: 0 as U16
-			replyText: "amqp: broker nacked published message (seq=" + I64ToString(deliveryTag as I64) + ")"
+			replyText: "amqp: broker nacked published message (seq=" + (deliveryTag as I64).ToString() + ")"
 			classId: 60 as U16
 			methodId: 120 as U16
 		}
@@ -130,10 +130,10 @@ def AmqpError {
 		match self.kind {
 			.Client => self.replyText
 			.Protocol => self.replyText
-			.AuthFailed => "amqp auth error (" + I64ToString(self.replyCode as I64) + "): " + self.replyText
+			.AuthFailed => "amqp auth error (" + (self.replyCode as I64).ToString() + "): " + self.replyText
 			.PublishNack => self.replyText
-			.ConnectionClosed => "amqp connection closed (" + I64ToString(self.replyCode as I64) + ", " + I64ToString(self.classId as I64) + "." + I64ToString(self.methodId as I64) + "): " + self.replyText
-			.ChannelClosed => "amqp channel closed (" + I64ToString(self.replyCode as I64) + ", " + I64ToString(self.classId as I64) + "." + I64ToString(self.methodId as I64) + "): " + self.replyText
+			.ConnectionClosed => "amqp connection closed (" + (self.replyCode as I64).ToString() + ", " + (self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " + self.replyText
+			.ChannelClosed => "amqp channel closed (" + (self.replyCode as I64).ToString() + ", " + (self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " + self.replyText
 		}
 	}
 }

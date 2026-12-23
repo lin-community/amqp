@@ -987,7 +987,7 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 	for fi < f32Cases.Len() {
 		let bits = f32Cases[fi]
 		let v = F32FromBits(bits)
-		t.Assert(F32ToBits(v) == bits, "F32 bit roundtrip mismatch at case " + I64ToString(fi))
+		t.Assert(F32ToBits(v) == bits, "F32 bit roundtrip mismatch at case " + fi.ToString())
 
 		var tbl = FieldTable.New()
 		tbl.Set("f", .F32(v))
@@ -1000,7 +1000,7 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 		}
 		// Table body: key short-string "f" (0x01 'f'), F32 tag 'f', then 4 big-endian payload bytes.
 		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 7 as U8, 1 as U8, b'f', b'f', (bits >> 24u32 & 0xFFu32) as U8, (bits >> 16u32 & 0xFFu32) as U8, (bits >> 8u32 & 0xFFu32) as U8, (bits & 0xFFu32) as U8]
-		t.Assert(BytesEqual(encoded, expected), "F32 AMQP wire encoding mismatch at case " + I64ToString(fi))
+		t.Assert(BytesEqual(encoded, expected), "F32 AMQP wire encoding mismatch at case " + fi.ToString())
 
 		let decoded = match FieldTable.Decode(encoded, 0) {
 			.Ok(pair) => {
@@ -1013,8 +1013,8 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 			}
 		}
 		match decoded.Get("f") {
-			.Some(.F32(dv)) => t.Assert(F32ToBits(dv) == bits, "F32 decoded bits mismatch at case " + I64ToString(fi))
-			_ => t.Fail("F32 decoded variant mismatch at case " + I64ToString(fi))
+			.Some(.F32(dv)) => t.Assert(F32ToBits(dv) == bits, "F32 decoded bits mismatch at case " + fi.ToString())
+			_ => t.Fail("F32 decoded variant mismatch at case " + fi.ToString())
 		}
 		fi += 1
 	}
@@ -1026,7 +1026,7 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 	for di < f64Cases.Len() {
 		let bits = f64Cases[di]
 		let v = F64FromBits(bits)
-		t.Assert(F64ToBits(v) == bits, "F64 bit roundtrip mismatch at case " + I64ToString(di))
+		t.Assert(F64ToBits(v) == bits, "F64 bit roundtrip mismatch at case " + di.ToString())
 
 		var tbl = FieldTable.New()
 		tbl.Set("f", .F64(v))
@@ -1039,7 +1039,7 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 		}
 		// Table body: key short-string "f" (0x01 'f'), F64 tag 'd', then 8 big-endian payload bytes.
 		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 11 as U8, 1 as U8, b'f', b'd', (bits >> 56u64 & 0xFFu64) as U8, (bits >> 48u64 & 0xFFu64) as U8, (bits >> 40u64 & 0xFFu64) as U8, (bits >> 32u64 & 0xFFu64) as U8, (bits >> 24u64 & 0xFFu64) as U8, (bits >> 16u64 & 0xFFu64) as U8, (bits >> 8u64 & 0xFFu64) as U8, (bits & 0xFFu64) as U8]
-		t.Assert(BytesEqual(encoded, expected), "F64 AMQP wire encoding mismatch at case " + I64ToString(di))
+		t.Assert(BytesEqual(encoded, expected), "F64 AMQP wire encoding mismatch at case " + di.ToString())
 
 		let decoded = match FieldTable.Decode(encoded, 0) {
 			.Ok(pair) => {
@@ -1052,8 +1052,8 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 			}
 		}
 		match decoded.Get("f") {
-			.Some(.F64(dv)) => t.Assert(F64ToBits(dv) == bits, "F64 decoded bits mismatch at case " + I64ToString(di))
-			_ => t.Fail("F64 decoded variant mismatch at case " + I64ToString(di))
+			.Some(.F64(dv)) => t.Assert(F64ToBits(dv) == bits, "F64 decoded bits mismatch at case " + di.ToString())
+			_ => t.Fail("F64 decoded variant mismatch at case " + di.ToString())
 		}
 		di += 1
 	}

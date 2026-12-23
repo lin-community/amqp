@@ -354,7 +354,7 @@ def FrameType {
 		if raw == FRAME_HEADER { return .Ok(.Header) }
 		if raw == FRAME_BODY { return .Ok(.Body) }
 		if raw == FRAME_HEARTBEAT { return .Ok(.Heartbeat) }
-		.Err(AmqpError.Protocol("amqp: unknown frame type: " + I64ToString(raw as I64)))
+		.Err(AmqpError.Protocol("amqp: unknown frame type: " + (raw as I64).ToString()))
 	}
 }
 
@@ -395,7 +395,7 @@ pub fun EncodeFrameIntoWithMax(out: List[U8], frame: Frame, frameMax: U32) -> Un
 	let limit = EffectiveFrameMax(frameMax)
 	let totalLen = FRAME_OVERHEAD + frame.payload.Len()
 	if totalLen > limit {
-		return .Err(AmqpError.Protocol("amqp: frame size " + I64ToString(totalLen) + " exceeds frame-max " + I64ToString(limit)))
+		return .Err(AmqpError.Protocol("amqp: frame size " + totalLen.ToString() + " exceeds frame-max " + limit.ToString()))
 	}
 	EncodeFrameInto(out, frame)
 	.Ok(.())
@@ -443,12 +443,12 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 	let totalLen = FRAME_OVERHEAD + payloadLen
 	let limit = EffectiveFrameMax(frameMax)
 	if totalLen > limit {
-		return .Err(AmqpError.Protocol("amqp: frame size " + I64ToString(totalLen) + " exceeds frame-max " + I64ToString(limit)))
+		return .Err(AmqpError.Protocol("amqp: frame size " + totalLen.ToString() + " exceeds frame-max " + limit.ToString()))
 	}
 	if avail < totalLen { return .Ok(.None) }
 	let endByte = buf[offset + 7 + payloadLen]
 	if endByte != FRAME_END {
-		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + I64ToString(endByte as I64)))
+		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + (endByte as I64).ToString()))
 	}
 	if ftype == .Heartbeat && (chRes.0 != 0 as U16 || payloadLen != 0) {
 		return .Err(AmqpError.Protocol("amqp: malformed heartbeat frame (must use channel 0 and empty payload)"))
@@ -523,7 +523,7 @@ pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> List[U8]
 		i += 1
 	}
 	if out.Len() as U64 != expectedSize {
-		return .Err(AmqpError.Protocol("amqp: body size mismatch: expected " + I64ToString(expectedSize as I64) + ", got " + I64ToString(out.Len())))
+		return .Err(AmqpError.Protocol("amqp: body size mismatch: expected " + (expectedSize as I64).ToString() + ", got " + out.Len().ToString()))
 	}
 	.Ok(out)
 }
@@ -533,7 +533,7 @@ pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> List[U8]
 /// Encodes an AMQP 0-9-1 `short-string` (1-byte length <= 255 + bytes).
 pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
 	if s.Len() > 255 {
-		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + I64ToString(s.Len()) + ")"))
+		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + s.Len().ToString() + ")"))
 	}
 	buf.Reserve(1 + s.Len())
 	buf.Push(s.Len() as U8)
@@ -958,7 +958,7 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
 	}
 	if tag == b'V' { return .Ok(.(FieldValue.Void, pos)) }
-	.Err(AmqpError.Protocol("amqp: unsupported FieldValue type tag: " + I64ToString(tag as I64)))
+	.Err(AmqpError.Protocol("amqp: unsupported FieldValue type tag: " + (tag as I64).ToString()))
 }
 
 /// Decodes a `FieldTable` starting at `offset` in `buf`.

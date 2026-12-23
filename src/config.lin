@@ -351,7 +351,7 @@ pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
 									return .Err(AmqpError.Client("amqp: frame_max must be 0 or >= 4096: " + v))
 								}
 								if n > MAX_FRAME_MAX as I64 {
-									return .Err(AmqpError.Client("amqp: frame_max exceeds maximum of " + I64ToString(MAX_FRAME_MAX as I64) + ": " + v))
+									return .Err(AmqpError.Client("amqp: frame_max exceeds maximum of " + (MAX_FRAME_MAX as I64).ToString() + ": " + v))
 								}
 								cfg.frameMax = n as U32
 							}

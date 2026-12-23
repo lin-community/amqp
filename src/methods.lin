@@ -1090,5 +1090,5 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 		if methodId == METHOD_CONFIRM_SELECT_OK { return .Ok(.ConfirmSelectOk) }
 	}
 
-	.Err(AmqpError.Protocol("amqp: unsupported method " + I64ToString(classId as I64) + "." + I64ToString(methodId as I64)))
+	.Err(AmqpError.Protocol("amqp: unsupported method " + (classId as I64).ToString() + "." + (methodId as I64).ToString()))
 }

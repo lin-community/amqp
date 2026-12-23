@@ -373,7 +373,7 @@ fun ReadNextFrameForChannel(conn: ^AmqpConnState, targetChannel: U16) -> Frame !
 fun ReadContentForChannel(conn: ^AmqpConnState, channelId: U16) -> struct(BasicProperties, List[U8]) ! AmqpError {
 	let hdrFrame = try ReadNextFrameForChannel(conn, channelId)
 	if hdrFrame.frameType != .Header {
-		return .Err(AmqpError.Protocol("amqp: expected Content Header frame on channel " + I64ToString(channelId as I64)))
+		return .Err(AmqpError.Protocol("amqp: expected Content Header frame on channel " + (channelId as I64).ToString()))
 	}
 	let hdr = try DecodeContentHeader(hdrFrame.payload)
 	let body: List[U8] = []
@@ -381,12 +381,12 @@ fun ReadContentForChannel(conn: ^AmqpConnState, channelId: U16) -> struct(BasicP
 	for body.Len() < expected {
 		let bf = try ReadNextFrameForChannel(conn, channelId)
 		if bf.frameType != .Body {
-			return .Err(AmqpError.Protocol("amqp: expected Content Body frame on channel " + I64ToString(channelId as I64)))
+			return .Err(AmqpError.Protocol("amqp: expected Content Body frame on channel " + (channelId as I64).ToString()))
 		}
 		PushBytes(body, bf.payload)
 	}
 	if body.Len() != expected {
-		return .Err(AmqpError.Protocol("amqp: received body size (" + I64ToString(body.Len()) + ") exceeds header body-size (" + I64ToString(expected) + ")"))
+		return .Err(AmqpError.Protocol("amqp: received body size (" + body.Len().ToString() + ") exceeds header body-size (" + expected.ToString() + ")"))
 	}
 	.Ok(.(hdr.properties, body))
 }
@@ -447,7 +447,7 @@ pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String,
 	}))
 	let methodPayloadLen = wire.Len() - methodStart - 7
 	if FRAME_OVERHEAD + methodPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " + I64ToString(FRAME_OVERHEAD + methodPayloadLen) + " exceeds frame-max " + I64ToString(frameLimit)))
+		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " + (FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " + frameLimit.ToString()))
 	}
 	try PutU32BEAt(wire, methodStart + 3, methodPayloadLen as U32)
 	wire.Push(FRAME_END)
@@ -458,7 +458,7 @@ pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String,
 	try EncodeContentHeaderInto(wire, CLASS_BASIC, body.Len() as U64, props)
 	let hdrPayloadLen = wire.Len() - hdrStart - 7
 	if FRAME_OVERHEAD + hdrPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: content header frame size " + I64ToString(FRAME_OVERHEAD + hdrPayloadLen) + " exceeds frame-max " + I64ToString(frameLimit)))
+		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() + " exceeds frame-max " + frameLimit.ToString()))
 	}
 	try PutU32BEAt(wire, hdrStart + 3, hdrPayloadLen as U32)
 	wire.Push(FRAME_END)
@@ -921,7 +921,7 @@ fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! 
 	for {
 		let f = try ReadNextFrameForChannel(conn, chId)
 		if f.frameType != .Method {
-			return .Err(AmqpError.Protocol("amqp: expected Method frame on channel " + I64ToString(chId as I64)))
+			return .Err(AmqpError.Protocol("amqp: expected Method frame on channel " + (chId as I64).ToString()))
 		}
 		let m = try DecodeMethod(f.payload)
 		let handled = try HandleAsyncChannelMethod(conn, ch, m)
@@ -1019,7 +1019,7 @@ def AmqpChannel {
 			return .Err(AmqpError.Client("amqp: connection is closed"))
 		}
 		if (*self.state).closed {
-			return .Err(AmqpError.Client("amqp: channel " + I64ToString((*self.state).channelId as I64) + " is closed"))
+			return .Err(AmqpError.Client("amqp: channel " + ((*self.state).channelId as I64).ToString() + " is closed"))
 		}
 		.Ok(.())
 	}
