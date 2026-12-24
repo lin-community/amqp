@@ -1,0 +1,195 @@
+//! Internal AMQP 0-9-1 channel queue compaction, async method dispatch,
+//! and locked publish/confirm helpers.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+// --- High-Level Channel (`AmqpChannel`) ---
+
+fun HandleAsyncChannelMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState, method: AmqpMethod) -> Bool ! AmqpError {
+	let chId = (*ch).channelId
+	match method {
+		.BasicDeliver(d) => {
+			let content = try ReadContentForChannel(conn, chId)
+			(*ch).deliveries.Push(Delivery{
+				consumerTag: d.consumerTag
+				deliveryTag: d.deliveryTag
+				redelivered: d.redelivered
+				exchange: d.exchange
+				routingKey: d.routingKey
+				properties: content.0
+				body: content.1
+				messageCount: 0 as U32
+			})
+			return .Ok(true)
+		}
+		.BasicReturn(r) => {
+			let content = try ReadContentForChannel(conn, chId)
+			(*ch).returns.Push(ReturnedMessage{
+				replyCode: r.replyCode
+				replyText: r.replyText
+				exchange: r.exchange
+				routingKey: r.routingKey
+				properties: content.0
+				body: content.1
+			})
+			return .Ok(true)
+		}
+		.BasicAck(a) => {
+			(*ch).confirms.Push(PublisherConfirm{ deliveryTag: a.deliveryTag; ack: true; multiple: a.multiple })
+			return .Ok(true)
+		}
+		.BasicNack(n) => {
+			(*ch).confirms.Push(PublisherConfirm{ deliveryTag: n.deliveryTag; ack: false; multiple: n.multiple })
+			return .Ok(true)
+		}
+		.ChannelClose(c) => {
+			_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+			(*ch).closed = true
+			ReleaseChannelId(conn, chId)
+			return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+		}
+		_ => .Ok(false)
+	}
+}
+
+fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! AmqpError {
+	let chId = (*ch).channelId
+	for {
+		let f = try ReadNextFrameForChannel(conn, chId)
+		if f.frameType != .Method {
+			return .Err(AmqpError.Protocol("amqp: expected Method frame on channel " + (chId as I64).ToString()))
+		}
+		let m = try DecodeMethod(f.payload)
+		let handled = try HandleAsyncChannelMethod(conn, ch, m)
+		if handled { continue }
+		return .Ok(m)
+	}
+	.Err(AmqpError.Client("amqp: channel closed"))
+}
+
+// Compact consumed prefix entries when the cursor grows large enough to matter.
+fun CompactDeliveries(ch: ^AmqpChannelState) {
+	let total = (*ch).deliveries.Len()
+	let head = (*ch).deliveryHead
+	if head <= 0 { return }
+	if head >= total {
+		(*ch).deliveries.Clear()
+		(*ch).deliveryHead = 0
+		return
+	}
+	if head >= QUEUE_COMPACT_THRESHOLD && head * 2 >= total {
+		(*ch).deliveries = SliceList[Delivery]((*ch).deliveries, head, total)
+		(*ch).deliveryHead = 0
+	}
+}
+
+fun CompactConfirms(ch: ^AmqpChannelState) {
+	let total = (*ch).confirms.Len()
+	let head = (*ch).confirmHead
+	if head <= 0 { return }
+	if head >= total {
+		(*ch).confirms.Clear()
+		(*ch).confirmHead = 0
+		return
+	}
+	if head >= QUEUE_COMPACT_THRESHOLD && head * 2 >= total {
+		(*ch).confirms = SliceList[PublisherConfirm]((*ch).confirms, head, total)
+		(*ch).confirmHead = 0
+	}
+}
+
+fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConfirm {
+	let cs = (*ch).confirms
+	let head = (*ch).confirmHead
+	var i = head
+	for i < cs.Len() {
+		let c = cs[i]
+		let matched = if c.multiple { c.deliveryTag >= targetSeqNo } else { c.deliveryTag == targetSeqNo }
+		if matched {
+			// Remove single-tag confirms (or multiple-tag confirms whose tag == targetSeqNo).
+			if !c.multiple || c.deliveryTag == targetSeqNo {
+				if i == head {
+					// Fast O(1) path: in-order confirmation at the queue head.
+					(*ch).confirmHead = head + 1
+					CompactConfirms(ch)
+				} else {
+					// Preserve ordering for out-of-order removals by slicing out the removed entry.
+					let kept: List[PublisherConfirm] = List[PublisherConfirm].WithCapacity(cs.Len() - head - 1)
+					if i > head {
+						kept.AppendSlice(cs[head..i])
+					}
+					if i + 1 < cs.Len() {
+						kept.AppendSlice(cs[i + 1..cs.Len()])
+					}
+					(*ch).confirms = kept
+					(*ch).confirmHead = 0
+				}
+			}
+			return .Some(c)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun PopQueuedDelivery(ch: ^AmqpChannelState) -> ?Delivery {
+	let ds = (*ch).deliveries
+	if (*ch).deliveryHead >= ds.Len() { return .None }
+	let first = ds[(*ch).deliveryHead]
+	(*ch).deliveryHead += 1
+	CompactDeliveries(ch)
+	.Some(first)
+}
+
+fun EnsureChannelOpen(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> Unit ! AmqpError {
+	if (*conn).closed {
+		return .Err(AmqpError.Client("amqp: connection is closed"))
+	}
+	if (*ch).closed {
+		return .Err(AmqpError.Client("amqp: channel " + ((*ch).channelId as I64).ToString() + " is closed"))
+	}
+	.Ok(.())
+}
+
+// Internal helpers assume the caller holds the connection lock.
+
+fun PublishAsyncLocked(conn: ^AmqpConnState, ch: ^AmqpChannelState, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+	try EnsureChannelOpen(conn, ch)
+	let chId = (*ch).channelId
+	let frameMax = (*conn).frameMax
+
+	var seqNo: U64 = 0 as U64
+	if (*ch).confirmMode {
+		(*ch).nextPublishSeqNo = (*ch).nextPublishSeqNo + 1 as U64
+		seqNo = (*ch).nextPublishSeqNo
+	}
+
+	// Assemble Method + Header + Body frames directly into one preallocated wire buffer.
+	let wire = try EncodePublishBytes(chId, exchange, routingKey, mandatory, immediate, props, body, frameMax)
+	try SendAllBytes((*conn).stream, wire)
+	.Ok(seqNo)
+}
+
+fun WaitForConfirmLocked(conn: ^AmqpConnState, ch: ^AmqpChannelState, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+	try EnsureChannelOpen(conn, ch)
+	if !(*ch).confirmMode {
+		return .Err(AmqpError.Client("amqp: channel is not in publisher confirm mode"))
+	}
+	for {
+		if let .Some(c) = TakeQueuedConfirm(ch, targetSeqNo) {
+			return .Ok(c)
+		}
+		let f = try ReadNextFrameForChannel(conn, (*ch).channelId)
+		if f.frameType != .Method {
+			return .Err(AmqpError.Protocol("amqp: unexpected non-method frame while awaiting publisher confirm"))
+		}
+		let m = try DecodeMethod(f.payload)
+		let handled = try HandleAsyncChannelMethod(conn, ch, m)
+		if !handled {
+			return .Err(AmqpError.Protocol("amqp: unexpected method while awaiting publisher confirm"))
+		}
+	}
+	.Err(AmqpError.Client("amqp: channel closed"))
+}

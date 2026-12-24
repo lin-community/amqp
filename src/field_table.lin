@@ -1,0 +1,400 @@
+//! Pure-Lin AMQP 0-9-1 `FieldValue` and `FieldTable` binary codec
+//! (supporting RabbitMQ / AMQP 0-9-1 errata type tags).
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+const MAX_FIELD_NESTING: I64 = 64
+
+// --- FieldValue & FieldTable Codec (RabbitMQ / AMQP 0-9-1 Errata Tags) ---
+
+/// A typed value inside an AMQP 0-9-1 `FieldTable` or `FieldArray`.
+pub enum FieldValue {
+	Bool(Bool)
+	I8(I8)
+	U8(U8)
+	I16(I16)
+	U16(U16)
+	I32(I32)
+	U32(U32)
+	I64(I64)
+	F32(F32)
+	F64(F64)
+	LongString(String)
+	ByteArray(List[U8])
+	Decimal(U8, I32)
+	FieldArray(List[FieldValue])
+	Timestamp(U64)
+	FieldTable(FieldTable)
+	Void
+}
+
+/// A single key-value entry in a `FieldTable`.
+pub struct FieldEntry {
+	pub key: String
+	pub value: FieldValue
+}
+
+/// Ordered AMQP 0-9-1 key-value field table (used for headers, server/client properties, and arguments).
+pub struct FieldTable {
+	pub entries: List[FieldEntry]
+}
+
+def FieldTable {
+	/// Creates an empty `FieldTable`.
+	pub fun New() -> FieldTable {
+		let items: List[FieldEntry] = []
+		FieldTable{ entries: items }
+	}
+
+	/// Returns the number of entries in this table.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` if this table has no entries.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0
+	}
+
+	/// Inserts or updates `key` with `value`.
+
+	pub fun Set(var self, key: String, value: FieldValue) {
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key {
+				self.entries.Set(i, FieldEntry{ key: key; value: value })
+				return
+			}
+			i += 1
+		}
+		self.entries.Push(FieldEntry{ key: key; value: value })
+	}
+
+	/// Looks up `key` in this table.
+
+	pub fun Get(self, key: String) -> ?FieldValue {
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key { return .Some(self.entries[i].value) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns `true` if `key` is present in this table.
+
+	pub fun Has(self, key: String) -> Bool {
+		match self.Get(key) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Removes `key` from this table if present, returning `true` when removed.
+
+	pub fun Remove(var self, key: String) -> Bool {
+		var found = false
+		let kept: List[FieldEntry] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == key {
+				found = true
+			} else {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		if found {
+			self.entries.Clear()
+			var j: I64 = 0
+			for j < kept.Len() {
+				self.entries.Push(kept[j])
+				j += 1
+			}
+		}
+		found
+	}
+
+	/// Returns the `LongString` value for `key`, if present and of that variant.
+
+	pub fun GetString(self, key: String) -> ?String {
+		match self.Get(key) {
+			.Some(.LongString(s)) => .Some(s)
+			_ => .None
+		}
+	}
+
+	/// Returns the `Bool` value for `key`, if present and of that variant.
+
+	pub fun GetBool(self, key: String) -> ?Bool {
+		match self.Get(key) {
+			.Some(.Bool(b)) => .Some(b)
+			_ => .None
+		}
+	}
+
+	/// Returns any integer value for `key` widened to `I64`, if present.
+
+	pub fun GetI64(self, key: String) -> ?I64 {
+		match self.Get(key) {
+			.Some(.I8(v)) => .Some(v as I64)
+			.Some(.U8(v)) => .Some(v as I64)
+			.Some(.I16(v)) => .Some(v as I64)
+			.Some(.U16(v)) => .Some(v as I64)
+			.Some(.I32(v)) => .Some(v as I64)
+			.Some(.U32(v)) => .Some(v as I64)
+			.Some(.I64(v)) => .Some(v)
+			_ => .None
+		}
+	}
+
+	/// Returns a nested `FieldTable` value for `key`, if present and of that variant.
+
+	pub fun GetTable(self, key: String) -> ?FieldTable {
+		match self.Get(key) {
+			.Some(.FieldTable(t)) => .Some(t)
+			_ => .None
+		}
+	}
+
+	/// Encodes this `FieldTable` into its AMQP 0-9-1 binary wire representation.
+
+	pub fun Encode(self) -> List[U8] ! AmqpError {
+		let out: List[U8] = []
+		try EncodeFieldTableInto(out, self, 0)
+		.Ok(out)
+	}
+
+	/// Decodes a `FieldTable` from `buf` starting at `offset`.
+
+	pub fun Decode(buf: List[U8], offset: I64) -> struct(FieldTable, I64) ! AmqpError {
+		DecodeFieldTableAt(buf, offset, 0)
+	}
+}
+
+fun EncodeFieldValueInto(buf: List[U8], val: FieldValue, depth: I64) -> Unit ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field value nesting depth exceeded"))
+	}
+	match val {
+		.Bool(v) => {
+			buf.Push(b't')
+			buf.Push(if v { 1 as U8 } else { 0 as U8 })
+		}
+		.I8(v) => {
+			buf.Push(b'b')
+			buf.Push(v as U8)
+		}
+		.U8(v) => {
+			buf.Push(b'B')
+			buf.Push(v)
+		}
+		.I16(v) => {
+			buf.Push(b's')
+			PushI16BE(buf, v)
+		}
+		.U16(v) => {
+			buf.Push(b'u')
+			PushU16BE(buf, v)
+		}
+		.I32(v) => {
+			buf.Push(b'I')
+			PushI32BE(buf, v)
+		}
+		.U32(v) => {
+			buf.Push(b'i')
+			PushU32BE(buf, v)
+		}
+		.I64(v) => {
+			buf.Push(b'l')
+			PushI64BE(buf, v)
+		}
+		.F32(v) => {
+			buf.Push(b'f')
+			PushU32BE(buf, F32ToBits(v))
+		}
+		.F64(v) => {
+			buf.Push(b'd')
+			PushU64BE(buf, F64ToBits(v))
+		}
+		.LongString(s) => {
+			buf.Push(b'S')
+			EncodeLongString(buf, s)
+		}
+		.ByteArray(bs) => {
+			buf.Push(b'x')
+			EncodeLongBytes(buf, bs)
+		}
+		.Decimal(scale, unscaled) => {
+			buf.Push(b'D')
+			buf.Push(scale)
+			PushI32BE(buf, unscaled)
+		}
+		.FieldArray(items) => {
+			buf.Push(b'A')
+			let lenPos = ReserveU32BE(buf)
+			let bodyStart = buf.Len()
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeFieldValueInto(buf, items[i], depth + 1)
+				i += 1
+			}
+			try PutU32BEAt(buf, lenPos, (buf.Len() - bodyStart) as U32)
+		}
+		.Timestamp(ts) => {
+			buf.Push(b'T')
+			PushU64BE(buf, ts)
+		}
+		.FieldTable(tbl) => {
+			buf.Push(b'F')
+			try EncodeFieldTableInto(buf, tbl, depth + 1)
+		}
+		.Void => {
+			buf.Push(b'V')
+		}
+	}
+	.Ok(.())
+}
+
+/// Encodes a `FieldTable` (4-byte byte length followed by entries) into `buf`,
+/// reserving the length prefix up front and backfilling it after writing entries in place.
+pub fun EncodeFieldTableInto(buf: List[U8], tbl: FieldTable, depth: I64) -> Unit ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
+	}
+	if tbl.entries.Len() > 0 {
+		buf.Reserve(tbl.entries.Len() * 8)
+	}
+	let lenPos = ReserveU32BE(buf)
+	let bodyStart = buf.Len()
+	var i: I64 = 0
+	for i < tbl.entries.Len() {
+		let e = tbl.entries[i]
+		try EncodeShortString(buf, e.key)
+		try EncodeFieldValueInto(buf, e.value, depth + 1)
+		i += 1
+	}
+	try PutU32BEAt(buf, lenPos, (buf.Len() - bodyStart) as U32)
+	.Ok(.())
+}
+
+fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldValue, I64) ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field value nesting depth exceeded"))
+	}
+	let tagRes = try ReadU8At(buf, offset)
+	let tag = tagRes.0
+	let pos = tagRes.1
+
+	if tag == b't' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.Bool(b.0 != 0 as U8), b.1))
+	}
+	if tag == b'b' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.I8(b.0 as I8), b.1))
+	}
+	if tag == b'B' {
+		let b = try ReadU8At(buf, pos)
+		return .Ok(.(FieldValue.U8(b.0), b.1))
+	}
+	if tag == b's' || tag == b'U' {
+		let v = try ReadI16BEAt(buf, pos)
+		return .Ok(.(FieldValue.I16(v.0), v.1))
+	}
+	if tag == b'u' {
+		let v = try ReadU16BEAt(buf, pos)
+		return .Ok(.(FieldValue.U16(v.0), v.1))
+	}
+	if tag == b'I' {
+		let v = try ReadI32BEAt(buf, pos)
+		return .Ok(.(FieldValue.I32(v.0), v.1))
+	}
+	if tag == b'i' {
+		let v = try ReadU32BEAt(buf, pos)
+		return .Ok(.(FieldValue.U32(v.0), v.1))
+	}
+	if tag == b'l' || tag == b'L' {
+		let v = try ReadI64BEAt(buf, pos)
+		return .Ok(.(FieldValue.I64(v.0), v.1))
+	}
+	if tag == b'f' {
+		let bits = try ReadU32BEAt(buf, pos)
+		return .Ok(.(FieldValue.F32(F32FromBits(bits.0)), bits.1))
+	}
+	if tag == b'd' {
+		let bits = try ReadU64BEAt(buf, pos)
+		return .Ok(.(FieldValue.F64(F64FromBits(bits.0)), bits.1))
+	}
+	if tag == b'S' {
+		let s = try DecodeLongString(buf, pos)
+		return .Ok(.(FieldValue.LongString(s.0), s.1))
+	}
+	if tag == b'x' {
+		let bs = try DecodeLongBytes(buf, pos)
+		return .Ok(.(FieldValue.ByteArray(bs.0), bs.1))
+	}
+	if tag == b'D' {
+		let sc = try ReadU8At(buf, pos)
+		let un = try ReadI32BEAt(buf, sc.1)
+		return .Ok(.(FieldValue.Decimal(sc.0, un.0), un.1))
+	}
+	if tag == b'A' {
+		let lenRes = try ReadU32BEAt(buf, pos)
+		let arrLen = lenRes.0 as I64
+		let start = lenRes.1
+		let end = start + arrLen
+		if arrLen < 0 || end > buf.Len() {
+			return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldArray"))
+		}
+		let items: List[FieldValue] = []
+		var cur = start
+		for cur < end {
+			let itemRes = try DecodeFieldValueAt(buf, cur, depth + 1)
+			items.Push(itemRes.0)
+			cur = itemRes.1
+		}
+		if cur != end {
+			return .Err(AmqpError.Protocol("amqp: FieldArray length mismatch"))
+		}
+		return .Ok(.(FieldValue.FieldArray(items), end))
+	}
+	if tag == b'T' {
+		let ts = try ReadU64BEAt(buf, pos)
+		return .Ok(.(FieldValue.Timestamp(ts.0), ts.1))
+	}
+	if tag == b'F' {
+		let tblRes = try DecodeFieldTableAt(buf, pos, depth + 1)
+		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
+	}
+	if tag == b'V' { return .Ok(.(FieldValue.Void, pos)) }
+	.Err(AmqpError.Protocol("amqp: unsupported FieldValue type tag: " + (tag as I64).ToString()))
+}
+
+/// Decodes a `FieldTable` starting at `offset` in `buf`.
+pub fun DecodeFieldTableAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldTable, I64) ! AmqpError {
+	if depth > MAX_FIELD_NESTING {
+		return .Err(AmqpError.Protocol("amqp: field table nesting depth exceeded"))
+	}
+	let lenRes = try ReadU32BEAt(buf, offset)
+	let tblLen = lenRes.0 as I64
+	let start = lenRes.1
+	let end = start + tblLen
+	if tblLen < 0 || end > buf.Len() {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldTable"))
+	}
+	var tbl = FieldTable.New()
+	var cur = start
+	for cur < end {
+		let keyRes = try DecodeShortString(buf, cur)
+		let valRes = try DecodeFieldValueAt(buf, keyRes.1, depth + 1)
+		tbl.entries.Push(FieldEntry{ key: keyRes.0; value: valRes.0 })
+		cur = valRes.1
+	}
+	if cur != end {
+		return .Err(AmqpError.Protocol("amqp: FieldTable length mismatch"))
+	}
+	.Ok(.(tbl, end))
+}

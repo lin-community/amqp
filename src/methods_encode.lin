@@ -1,0 +1,394 @@
+//! AMQP 0-9-1 binary method payload and frame encoder.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+// --- Bit-Packing Helpers ---
+
+fun PackBits1(b0: Bool) -> U8 {
+	if b0 {
+		0x01 as U8
+	} else {
+		0 as U8
+	}
+}
+
+fun PackBits2(b0: Bool, b1: Bool) -> U8 {
+	var v: U8 = 0 as U8
+	if b0 {
+		v = v | 0x01 as U8
+	}
+	if b1 {
+		v = v | 0x02 as U8
+	}
+	v
+}
+
+fun PackBits3(b0: Bool, b1: Bool, b2: Bool) -> U8 {
+	var v: U8 = 0 as U8
+	if b0 {
+		v = v | 0x01 as U8
+	}
+	if b1 {
+		v = v | 0x02 as U8
+	}
+	if b2 {
+		v = v | 0x04 as U8
+	}
+	v
+}
+
+fun PackBits4(b0: Bool, b1: Bool, b2: Bool, b3: Bool) -> U8 {
+	var v: U8 = 0 as U8
+	if b0 {
+		v = v | 0x01 as U8
+	}
+	if b1 {
+		v = v | 0x02 as U8
+	}
+	if b2 {
+		v = v | 0x04 as U8
+	}
+	if b3 {
+		v = v | 0x08 as U8
+	}
+	v
+}
+
+fun PackBits5(b0: Bool, b1: Bool, b2: Bool, b3: Bool, b4: Bool) -> U8 {
+	var v: U8 = 0 as U8
+	if b0 {
+		v = v | 0x01 as U8
+	}
+	if b1 {
+		v = v | 0x02 as U8
+	}
+	if b2 {
+		v = v | 0x04 as U8
+	}
+	if b3 {
+		v = v | 0x08 as U8
+	}
+	if b4 {
+		v = v | 0x10 as U8
+	}
+	v
+}
+
+// --- Method Encoder ---
+
+/// Encodes an `AmqpMethod` into its method frame payload (`class-id`, `method-id`, arguments).
+/// Appends the binary encoding of `method` directly into `out`.
+pub fun EncodeMethodInto(out: List[U8], method: AmqpMethod) -> Unit ! AmqpError {
+	match method {
+		.ConnectionStart(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_START)
+			out.Push(a.versionMajor)
+			out.Push(a.versionMinor)
+			try EncodeFieldTableInto(out, a.serverProperties, 0)
+			EncodeLongString(out, a.mechanisms)
+			EncodeLongString(out, a.locales)
+		}
+		.ConnectionStartOk(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_START_OK)
+			try EncodeFieldTableInto(out, a.clientProperties, 0)
+			try EncodeShortString(out, a.mechanism)
+			EncodeLongString(out, a.response)
+			try EncodeShortString(out, a.locale)
+		}
+		.ConnectionTune(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_TUNE)
+			PushU16BE(out, a.channelMax)
+			PushU32BE(out, a.frameMax)
+			PushU16BE(out, a.heartbeat)
+		}
+		.ConnectionTuneOk(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_TUNE_OK)
+			PushU16BE(out, a.channelMax)
+			PushU32BE(out, a.frameMax)
+			PushU16BE(out, a.heartbeat)
+		}
+		.ConnectionOpen(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_OPEN)
+			try EncodeShortString(out, a.virtualHost)
+			try EncodeShortString(out, "")
+			out.Push(0 as U8)
+		}
+		.ConnectionOpenOk(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_OPEN_OK)
+			try EncodeShortString(out, a.reserved1)
+		}
+		.ConnectionClose(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_CLOSE)
+			PushU16BE(out, a.replyCode)
+			try EncodeShortString(out, a.replyText)
+			PushU16BE(out, a.classId)
+			PushU16BE(out, a.methodId)
+		}
+		.ConnectionCloseOk => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_CLOSE_OK)
+		}
+		.ConnectionBlocked(a) => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_BLOCKED)
+			try EncodeShortString(out, a.reason)
+		}
+		.ConnectionUnblocked => {
+			PushU16BE(out, CLASS_CONNECTION)
+			PushU16BE(out, METHOD_CONNECTION_UNBLOCKED)
+		}
+		.ChannelOpen(a) => {
+			PushU16BE(out, CLASS_CHANNEL)
+			PushU16BE(out, METHOD_CHANNEL_OPEN)
+			try EncodeShortString(out, a.reserved1)
+		}
+		.ChannelOpenOk(a) => {
+			PushU16BE(out, CLASS_CHANNEL)
+			PushU16BE(out, METHOD_CHANNEL_OPEN_OK)
+			EncodeLongString(out, a.reserved1)
+		}
+		.ChannelClose(a) => {
+			PushU16BE(out, CLASS_CHANNEL)
+			PushU16BE(out, METHOD_CHANNEL_CLOSE)
+			PushU16BE(out, a.replyCode)
+			try EncodeShortString(out, a.replyText)
+			PushU16BE(out, a.classId)
+			PushU16BE(out, a.methodId)
+		}
+		.ChannelCloseOk => {
+			PushU16BE(out, CLASS_CHANNEL)
+			PushU16BE(out, METHOD_CHANNEL_CLOSE_OK)
+		}
+		.ExchangeDeclare(a) => {
+			PushU16BE(out, CLASS_EXCHANGE)
+			PushU16BE(out, METHOD_EXCHANGE_DECLARE)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.kind)
+			out.Push(PackBits5(a.passive, a.durable, a.autoDelete, a.isInternal, a.noWait))
+			try EncodeFieldTableInto(out, a.arguments, 0)
+		}
+		.ExchangeDeclareOk => {
+			PushU16BE(out, CLASS_EXCHANGE)
+			PushU16BE(out, METHOD_EXCHANGE_DECLARE_OK)
+		}
+		.ExchangeDelete(a) => {
+			PushU16BE(out, CLASS_EXCHANGE)
+			PushU16BE(out, METHOD_EXCHANGE_DELETE)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.exchange)
+			out.Push(PackBits2(a.ifUnused, a.noWait))
+		}
+		.ExchangeDeleteOk => {
+			PushU16BE(out, CLASS_EXCHANGE)
+			PushU16BE(out, METHOD_EXCHANGE_DELETE_OK)
+		}
+		.QueueDeclare(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_DECLARE)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			out.Push(PackBits5(a.passive, a.durable, a.exclusive, a.autoDelete, a.noWait))
+			try EncodeFieldTableInto(out, a.arguments, 0)
+		}
+		.QueueDeclareOk(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_DECLARE_OK)
+			try EncodeShortString(out, a.queue)
+			PushU32BE(out, a.messageCount)
+			PushU32BE(out, a.consumerCount)
+		}
+		.QueueBind(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_BIND)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+			out.Push(PackBits1(a.noWait))
+			try EncodeFieldTableInto(out, a.arguments, 0)
+		}
+		.QueueBindOk => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_BIND_OK)
+		}
+		.QueueUnbind(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_UNBIND)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+			try EncodeFieldTableInto(out, a.arguments, 0)
+		}
+		.QueueUnbindOk => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_UNBIND_OK)
+		}
+		.QueuePurge(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_PURGE)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			out.Push(PackBits1(a.noWait))
+		}
+		.QueuePurgeOk(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_PURGE_OK)
+			PushU32BE(out, a.messageCount)
+		}
+		.QueueDelete(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_DELETE)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			out.Push(PackBits3(a.ifUnused, a.ifEmpty, a.noWait))
+		}
+		.QueueDeleteOk(a) => {
+			PushU16BE(out, CLASS_QUEUE)
+			PushU16BE(out, METHOD_QUEUE_DELETE_OK)
+			PushU32BE(out, a.messageCount)
+		}
+		.BasicQos(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_QOS)
+			PushU32BE(out, a.prefetchSize)
+			PushU16BE(out, a.prefetchCount)
+			out.Push(PackBits1(a.global))
+		}
+		.BasicQosOk => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_QOS_OK)
+		}
+		.BasicConsume(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_CONSUME)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			try EncodeShortString(out, a.consumerTag)
+			out.Push(PackBits4(a.noLocal, a.noAck, a.exclusive, a.noWait))
+			try EncodeFieldTableInto(out, a.arguments, 0)
+		}
+		.BasicConsumeOk(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_CONSUME_OK)
+			try EncodeShortString(out, a.consumerTag)
+		}
+		.BasicCancel(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_CANCEL)
+			try EncodeShortString(out, a.consumerTag)
+			out.Push(PackBits1(a.noWait))
+		}
+		.BasicCancelOk(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_CANCEL_OK)
+			try EncodeShortString(out, a.consumerTag)
+		}
+		.BasicPublish(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_PUBLISH)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+			out.Push(PackBits2(a.mandatory, a.immediate))
+		}
+		.BasicReturn(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_RETURN)
+			PushU16BE(out, a.replyCode)
+			try EncodeShortString(out, a.replyText)
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+		}
+		.BasicDeliver(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_DELIVER)
+			try EncodeShortString(out, a.consumerTag)
+			PushU64BE(out, a.deliveryTag)
+			out.Push(PackBits1(a.redelivered))
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+		}
+		.BasicGet(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_GET)
+			PushU16BE(out, 0 as U16)
+			try EncodeShortString(out, a.queue)
+			out.Push(PackBits1(a.noAck))
+		}
+		.BasicGetOk(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_GET_OK)
+			PushU64BE(out, a.deliveryTag)
+			out.Push(PackBits1(a.redelivered))
+			try EncodeShortString(out, a.exchange)
+			try EncodeShortString(out, a.routingKey)
+			PushU32BE(out, a.messageCount)
+		}
+		.BasicGetEmpty(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_GET_EMPTY)
+			try EncodeShortString(out, a.clusterId)
+		}
+		.BasicAck(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_ACK)
+			PushU64BE(out, a.deliveryTag)
+			out.Push(PackBits1(a.multiple))
+		}
+		.BasicReject(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_REJECT)
+			PushU64BE(out, a.deliveryTag)
+			out.Push(PackBits1(a.requeue))
+		}
+		.BasicNack(a) => {
+			PushU16BE(out, CLASS_BASIC)
+			PushU16BE(out, METHOD_BASIC_NACK)
+			PushU64BE(out, a.deliveryTag)
+			out.Push(PackBits2(a.multiple, a.requeue))
+		}
+		.ConfirmSelect(a) => {
+			PushU16BE(out, CLASS_CONFIRM)
+			PushU16BE(out, METHOD_CONFIRM_SELECT)
+			out.Push(PackBits1(a.noWait))
+		}
+		.ConfirmSelectOk => {
+			PushU16BE(out, CLASS_CONFIRM)
+			PushU16BE(out, METHOD_CONFIRM_SELECT_OK)
+		}
+	}
+	.Ok(.())
+}
+
+/// Encodes an `AmqpMethod` into a new payload byte list.
+pub fun EncodeMethod(method: AmqpMethod) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	try EncodeMethodInto(out, method)
+	.Ok(out)
+}
+
+/// Appends a complete `FrameType.Method` frame (header + encoded method payload + `0xCE`) into `out`
+/// using a single-pass placeholder header whose size field is backfilled after encoding.
+pub fun EncodeMethodFrameInto(out: List[U8], channel: U16, method: AmqpMethod) -> Unit ! AmqpError {
+	let start = out.Len()
+	PushFrameHeader(out, .Method, channel, 0)
+	try EncodeMethodInto(out, method)
+	try PutU32BEAt(out, start + 3, (out.Len() - start - 7) as U32)
+	out.Push(FRAME_END)
+	.Ok(.())
+}
+
+/// Encodes an `AmqpMethod` wrapped in a `FrameType.Method` wire frame for `channel`.
+pub fun EncodeMethodFrame(channel: U16, method: AmqpMethod) -> Frame ! AmqpError {
+	let payload = try EncodeMethod(method)
+	.Ok(Frame{ frameType: .Method; channel: channel; payload: payload })
+}

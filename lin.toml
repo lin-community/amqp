@@ -1,6 +1,6 @@
 [package]
 name = "amqp"
-version = "0.1.5"
+version = "0.1.6"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and TCP client with field tables, basic properties, multi-frame bodies, publisher confirms, and consumers."

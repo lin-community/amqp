@@ -1,0 +1,506 @@
+//! High-level AMQP 0-9-1 channel (`AmqpChannel`) for exchanges, queues,
+//! QoS, publisher confirms, publishing, `Basic.Get`, and `Basic.Consume`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+pub struct AmqpChannel {
+	conn: ^AmqpConnState
+	state: ^AmqpChannelState
+}
+
+def AmqpChannel {
+	/// An AMQP 0-9-1 multiplexed channel supporting exchange/queue management,
+	/// QoS, publisher confirms, publishing, `Basic.Get`, and `Basic.Consume`.
+
+	/// Returns this channel's AMQP channel number (`>= 1`).
+
+	pub fun ChannelId(self) -> U16 {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*self.state).channelId
+	}
+
+	/// Returns `true` if this channel or its parent connection is closed.
+
+	pub fun IsClosed(self) -> Bool {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*self.state).closed || (*conn).closed
+	}
+
+	/// Returns `true` if RabbitMQ publisher confirm mode has been enabled via `ConfirmSelect`.
+
+	pub fun IsConfirmMode(self) -> Bool {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*self.state).confirmMode
+	}
+
+	/// Declares an exchange (`Exchange.Declare` / `Exchange.DeclareOk`).
+
+	pub fun ExchangeDeclare(self, name: String, kind: String, durable: Bool, autoDelete: Bool, isInternal: Bool, passive: Bool, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDeclare(ExchangeDeclareArgs{
+			exchange: name
+			kind: kind
+			passive: passive
+			durable: durable
+			autoDelete: autoDelete
+			isInternal: isInternal
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ExchangeDeclareOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Exchange.DeclareOk"))
+		}
+	}
+
+	/// Deletes an exchange (`Exchange.Delete` / `Exchange.DeleteOk`).
+
+	pub fun ExchangeDelete(self, name: String, ifUnused: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDelete(ExchangeDeleteArgs{ exchange: name; ifUnused: ifUnused; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ExchangeDeleteOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Exchange.DeleteOk"))
+		}
+	}
+
+	/// Declares a queue (`Queue.Declare` / `Queue.DeclareOk`) and returns its `QueueInfo`.
+
+	pub fun QueueDeclare(self, name: String, durable: Bool, exclusive: Bool, autoDelete: Bool, passive: Bool, args: FieldTable) -> QueueInfo ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDeclare(QueueDeclareArgs{
+			queue: name
+			passive: passive
+			durable: durable
+			exclusive: exclusive
+			autoDelete: autoDelete
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueDeclareOk(ok) => .Ok(QueueInfo{
+				name: ok.queue
+				messageCount: ok.messageCount
+				consumerCount: ok.consumerCount
+			})
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.DeclareOk"))
+		}
+	}
+
+	/// Binds `queue` to `exchange` with `routingKey` (`Queue.Bind` / `Queue.BindOk`).
+
+	pub fun QueueBind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueBind(QueueBindArgs{
+			queue: queue
+			exchange: exchange
+			routingKey: routingKey
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueBindOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.BindOk"))
+		}
+	}
+
+	/// Unbinds `queue` from `exchange` with `routingKey` (`Queue.Unbind` / `Queue.UnbindOk`).
+
+	pub fun QueueUnbind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueUnbind(QueueUnbindArgs{
+			queue: queue
+			exchange: exchange
+			routingKey: routingKey
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueUnbindOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.UnbindOk"))
+		}
+	}
+
+	/// Purges all ready messages from `queue` (`Queue.Purge` / `Queue.PurgeOk`), returning the count removed.
+
+	pub fun QueuePurge(self, queue: String) -> U32 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueuePurge(QueuePurgeArgs{ queue: queue; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueuePurgeOk(ok) => .Ok(ok.messageCount)
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.PurgeOk"))
+		}
+	}
+
+	/// Deletes `queue` (`Queue.Delete` / `Queue.DeleteOk`), returning the number of purged messages.
+
+	pub fun QueueDelete(self, queue: String, ifUnused: Bool, ifEmpty: Bool) -> U32 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .QueueDelete(QueueDeleteArgs{
+			queue: queue
+			ifUnused: ifUnused
+			ifEmpty: ifEmpty
+			noWait: false
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.QueueDeleteOk(ok) => .Ok(ok.messageCount)
+			_ => .Err(AmqpError.Protocol("amqp: expected Queue.DeleteOk"))
+		}
+	}
+
+	/// Configures channel quality-of-service prefetch limits (`Basic.Qos` / `Basic.QosOk`).
+
+	pub fun Qos(self, prefetchCount: U16, prefetchSize: U32, global: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicQos(BasicQosArgs{
+			prefetchSize: prefetchSize
+			prefetchCount: prefetchCount
+			global: global
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicQosOk => .Ok(.())
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.QosOk"))
+		}
+	}
+
+	/// Enables RabbitMQ publisher confirms on this channel (`Confirm.Select` / `Confirm.SelectOk`).
+
+	pub fun ConfirmSelect(self) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .ConfirmSelect(ConfirmSelectArgs{ noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.ConfirmSelectOk => {
+				(*self.state).confirmMode = true
+				.Ok(.())
+			}
+			_ => .Err(AmqpError.Protocol("amqp: expected Confirm.SelectOk"))
+		}
+	}
+
+	/// Sends `Basic.Publish`, the Content Header frame, and any multi-frame Content Body chunks
+	/// without waiting for a broker confirmation. Returns the 1-based publish sequence number when
+	/// publisher confirm mode is active, or `0` otherwise.
+
+	pub fun PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		PublishAsyncLocked(self.conn, self.state, exchange, routingKey, mandatory, immediate, props, body)
+	}
+
+	/// Waits for the broker's publisher confirmation (`Basic.Ack` or `Basic.Nack`) covering `targetSeqNo`.
+
+	pub fun WaitForConfirm(self, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		WaitForConfirmLocked(self.conn, self.state, targetSeqNo)
+	}
+
+	/// Publishes a message with `props` and `body` to `exchange` / `routingKey`.
+	///
+	/// When `ConfirmSelect()` has been enabled on this channel, automatically waits for the
+	/// broker's publisher confirmation and returns `AmqpError.PublishNack` if the broker nacks it.
+
+	pub fun Publish(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		let seqNo = try PublishAsyncLocked(self.conn, self.state, exchange, routingKey, mandatory, immediate, props, body)
+		if (*self.state).confirmMode {
+			let confirm = try WaitForConfirmLocked(self.conn, self.state, seqNo)
+			if !confirm.ack { return .Err(AmqpError.PublishNack(confirm.deliveryTag)) }
+		}
+		.Ok(.())
+	}
+
+	/// Synchronously fetches a single message from `queue` (`Basic.Get`).
+	/// Returns `.Ok(.None)` when the queue is empty (`Basic.GetEmpty`).
+
+	pub fun BasicGet(self, queue: String, noAck: Bool) -> ?Delivery ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicGet(BasicGetArgs{ queue: queue; noAck: noAck }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicGetEmpty(_) => .Ok(.None)
+			.BasicGetOk(ok) => {
+				let content = try ReadContentForChannel(self.conn, (*self.state).channelId)
+				.Ok(.Some(Delivery{
+					consumerTag: ""
+					deliveryTag: ok.deliveryTag
+					redelivered: ok.redelivered
+					exchange: ok.exchange
+					routingKey: ok.routingKey
+					properties: content.0
+					body: content.1
+					messageCount: ok.messageCount
+				}))
+			}
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.GetOk or Basic.GetEmpty"))
+		}
+	}
+
+	/// Registers a consumer on `queue` (`Basic.Consume` / `Basic.ConsumeOk`) and returns
+	/// the broker-assigned (or confirmed) consumer tag.
+
+	pub fun BasicConsume(self, queue: String, consumerTag: String, noLocal: Bool, noAck: Bool, exclusive: Bool, args: FieldTable) -> String ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicConsume(BasicConsumeArgs{
+			queue: queue
+			consumerTag: consumerTag
+			noLocal: noLocal
+			noAck: noAck
+			exclusive: exclusive
+			noWait: false
+			arguments: args
+		}))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicConsumeOk(ok) => .Ok(ok.consumerTag)
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.ConsumeOk"))
+		}
+	}
+
+	/// Cancels an active consumer (`Basic.Cancel` / `Basic.CancelOk`).
+
+	pub fun BasicCancel(self, consumerTag: String) -> String ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicCancel(BasicCancelArgs{ consumerTag: consumerTag; noWait: false }))
+		let reply = try ReadSyncMethod(self.conn, self.state)
+		match reply {
+			.BasicCancelOk(ok) => .Ok(ok.consumerTag)
+			_ => .Err(AmqpError.Protocol("amqp: expected Basic.CancelOk"))
+		}
+	}
+
+	/// Blocks until the next `Basic.Deliver` message arrives on this channel and returns it.
+
+	pub fun NextDelivery(self) -> Delivery ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		for {
+			if let .Some(d) = PopQueuedDelivery(self.state) {
+				return .Ok(d)
+			}
+			let f = try ReadNextFrameForChannel(self.conn, (*self.state).channelId)
+			if f.frameType != .Method {
+				return .Err(AmqpError.Protocol("amqp: expected Method frame while awaiting delivery"))
+			}
+			let m = try DecodeMethod(f.payload)
+			let handled = try HandleAsyncChannelMethod(self.conn, self.state, m)
+			if !handled {
+				return .Err(AmqpError.Protocol("amqp: unexpected method while awaiting delivery"))
+			}
+		}
+		.Err(AmqpError.Client("amqp: channel closed"))
+	}
+
+	/// Acknowledges one or multiple delivered messages (`Basic.Ack`).
+
+	pub fun Ack(self, deliveryTag: U64, multiple: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicAck(BasicAckArgs{ deliveryTag: deliveryTag; multiple: multiple }))
+	}
+
+	/// Negatively acknowledges one or multiple delivered messages (`Basic.Nack`, RabbitMQ extension).
+
+	pub fun Nack(self, deliveryTag: U64, multiple: Bool, requeue: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicNack(BasicNackArgs{ deliveryTag: deliveryTag; multiple: multiple; requeue: requeue }))
+	}
+
+	/// Rejects a single delivered message (`Basic.Reject`).
+
+	pub fun Reject(self, deliveryTag: U64, requeue: Bool) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		try EnsureChannelOpen(self.conn, self.state)
+		SendMethodRaw(self.conn, (*self.state).channelId, .BasicReject(BasicRejectArgs{ deliveryTag: deliveryTag; requeue: requeue }))
+	}
+
+	/// Drains and returns any asynchronous `Basic.Return` messages received on this channel.
+
+	pub fun TakeReturnedMessages(self) -> List[ReturnedMessage] {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		let rs = (*self.state).returns
+		let out: List[ReturnedMessage] = List[ReturnedMessage].WithCapacity(rs.Len())
+		if rs.Len() > 0 {
+			out.AppendSlice(rs[0..rs.Len()])
+		}
+		rs.Clear()
+		out
+	}
+
+	/// Gracefully closes this channel (`Channel.Close` / `Channel.CloseOk`).
+
+	pub fun Close(self) -> Unit ! AmqpError {
+		self.CloseWithReply(REPLY_SUCCESS, "Normal shutdown")
+	}
+
+	/// Gracefully closes this channel with an explicit reply code and reason text.
+
+	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
+		let conn = self.conn
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		let chId = (*self.state).channelId
+		if (*self.state).closed || (*conn).closed {
+			(*self.state).closed = true
+			ReleaseChannelId(conn, chId)
+			return .Ok(.())
+		}
+		match SendMethodRaw(conn, chId, .ChannelClose(ChannelCloseArgs{
+			replyCode: replyCode
+			replyText: replyText
+			classId: 0 as U16
+			methodId: 0 as U16
+		})) {
+			.Ok(_) => {}
+			.Err(e) => {
+				(*self.state).closed = true
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
+		for {
+			let f = match ReadNextFrameForChannel(conn, chId) {
+				.Ok(frame) => frame
+				.Err(e) => {
+					(*self.state).closed = true
+					ReleaseChannelId(conn, chId)
+					return .Err(e)
+				}
+			}
+			if f.frameType == .Method {
+				if let .Ok(m) = DecodeMethod(f.payload) {
+					match m {
+						.ChannelCloseOk => {
+							(*self.state).closed = true
+							ReleaseChannelId(conn, chId)
+							return .Ok(.())
+						}
+						.ChannelClose(_) => {
+							_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+							(*self.state).closed = true
+							ReleaseChannelId(conn, chId)
+							return .Ok(.())
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+}

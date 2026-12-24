@@ -1,0 +1,390 @@
+//! Pure-Lin AMQP 0-9-1 `BasicProperties` and Content Header frame codec.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// BasicProperties bitmask flags (bits 15..2 in wire order).
+pub const PROP_CONTENT_TYPE: U16 = 0x8000 as U16
+pub const PROP_CONTENT_ENCODING: U16 = 0x4000 as U16
+pub const PROP_HEADERS: U16 = 0x2000 as U16
+pub const PROP_DELIVERY_MODE: U16 = 0x1000 as U16
+pub const PROP_PRIORITY: U16 = 0x0800 as U16
+pub const PROP_CORRELATION_ID: U16 = 0x0400 as U16
+pub const PROP_REPLY_TO: U16 = 0x0200 as U16
+pub const PROP_EXPIRATION: U16 = 0x0100 as U16
+pub const PROP_MESSAGE_ID: U16 = 0x0080 as U16
+pub const PROP_TIMESTAMP: U16 = 0x0040 as U16
+pub const PROP_TYPE: U16 = 0x0020 as U16
+pub const PROP_USER_ID: U16 = 0x0010 as U16
+pub const PROP_APP_ID: U16 = 0x0008 as U16
+pub const PROP_CLUSTER_ID: U16 = 0x0004 as U16
+
+/// Delivery mode constants for `BasicProperties.deliveryMode`.
+pub const DELIVERY_MODE_TRANSIENT: U8 = 1 as U8
+pub const DELIVERY_MODE_PERSISTENT: U8 = 2 as U8
+
+// --- BasicProperties & Content Header Frame Codec ---
+
+/// AMQP 0-9-1 Basic content properties carried inside `FRAME_HEADER`.
+pub struct BasicProperties {
+	pub contentType: ?String
+	pub contentEncoding: ?String
+	pub headers: ?FieldTable
+	pub deliveryMode: ?U8
+	pub priority: ?U8
+	pub correlationId: ?String
+	pub replyTo: ?String
+	pub expiration: ?String
+	pub messageId: ?String
+	pub timestamp: ?U64
+	pub msgType: ?String
+	pub userId: ?String
+	pub appId: ?String
+	pub clusterId: ?String
+}
+
+def BasicProperties {
+	/// Creates an empty `BasicProperties` with all optional fields unset.
+	pub fun Empty() -> BasicProperties {
+		BasicProperties{
+			contentType: .None
+			contentEncoding: .None
+			headers: .None
+			deliveryMode: .None
+			priority: .None
+			correlationId: .None
+			replyTo: .None
+			expiration: .None
+			messageId: .None
+			timestamp: .None
+			msgType: .None
+			userId: .None
+			appId: .None
+			clusterId: .None
+		}
+	}
+
+	/// Computes the AMQP 0-9-1 16-bit property presence bitmask.
+
+	pub fun Flags(self) -> U16 {
+		var flags: U16 = 0 as U16
+		if let .Some(_) = self.contentType {
+			flags = flags | PROP_CONTENT_TYPE
+		}
+		if let .Some(_) = self.contentEncoding {
+			flags = flags | PROP_CONTENT_ENCODING
+		}
+		if let .Some(_) = self.headers {
+			flags = flags | PROP_HEADERS
+		}
+		if let .Some(_) = self.deliveryMode {
+			flags = flags | PROP_DELIVERY_MODE
+		}
+		if let .Some(_) = self.priority {
+			flags = flags | PROP_PRIORITY
+		}
+		if let .Some(_) = self.correlationId {
+			flags = flags | PROP_CORRELATION_ID
+		}
+		if let .Some(_) = self.replyTo {
+			flags = flags | PROP_REPLY_TO
+		}
+		if let .Some(_) = self.expiration {
+			flags = flags | PROP_EXPIRATION
+		}
+		if let .Some(_) = self.messageId {
+			flags = flags | PROP_MESSAGE_ID
+		}
+		if let .Some(_) = self.timestamp {
+			flags = flags | PROP_TIMESTAMP
+		}
+		if let .Some(_) = self.msgType {
+			flags = flags | PROP_TYPE
+		}
+		if let .Some(_) = self.userId {
+			flags = flags | PROP_USER_ID
+		}
+		if let .Some(_) = self.appId {
+			flags = flags | PROP_APP_ID
+		}
+		if let .Some(_) = self.clusterId {
+			flags = flags | PROP_CLUSTER_ID
+		}
+		flags
+	}
+
+	/// Returns a copy with `contentType` set.
+
+	pub fun WithContentType(self, v: String) -> BasicProperties {
+		var p = self
+		p.contentType = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `contentEncoding` set.
+
+	pub fun WithContentEncoding(self, v: String) -> BasicProperties {
+		var p = self
+		p.contentEncoding = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `headers` set.
+
+	pub fun WithHeaders(self, v: FieldTable) -> BasicProperties {
+		var p = self
+		p.headers = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `deliveryMode` set (`1` = transient, `2` = persistent).
+
+	pub fun WithDeliveryMode(self, v: U8) -> BasicProperties {
+		var p = self
+		p.deliveryMode = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `priority` set (`0..9`).
+
+	pub fun WithPriority(self, v: U8) -> BasicProperties {
+		var p = self
+		p.priority = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `correlationId` set.
+
+	pub fun WithCorrelationId(self, v: String) -> BasicProperties {
+		var p = self
+		p.correlationId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `replyTo` set.
+
+	pub fun WithReplyTo(self, v: String) -> BasicProperties {
+		var p = self
+		p.replyTo = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `expiration` set (milliseconds as ASCII string).
+
+	pub fun WithExpiration(self, v: String) -> BasicProperties {
+		var p = self
+		p.expiration = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `messageId` set.
+
+	pub fun WithMessageId(self, v: String) -> BasicProperties {
+		var p = self
+		p.messageId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `timestamp` set (POSIX seconds).
+
+	pub fun WithTimestamp(self, v: U64) -> BasicProperties {
+		var p = self
+		p.timestamp = .Some(v)
+		p
+	}
+
+	/// Returns a copy with AMQP `type` (`msgType`) set.
+
+	pub fun WithType(self, v: String) -> BasicProperties {
+		var p = self
+		p.msgType = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `userId` set.
+
+	pub fun WithUserId(self, v: String) -> BasicProperties {
+		var p = self
+		p.userId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `appId` set.
+
+	pub fun WithAppId(self, v: String) -> BasicProperties {
+		var p = self
+		p.appId = .Some(v)
+		p
+	}
+
+	/// Returns a copy with `clusterId` set.
+
+	pub fun WithClusterId(self, v: String) -> BasicProperties {
+		var p = self
+		p.clusterId = .Some(v)
+		p
+	}
+}
+
+/// Decoded payload of an AMQP 0-9-1 Content Header frame (`FRAME_HEADER`).
+pub struct ContentHeader {
+	pub classId: U16
+	pub weight: U16
+	pub bodySize: U64
+	pub properties: BasicProperties
+}
+
+/// Appends a Content Header payload for `classId`, `bodySize`, and `props` directly into `out`.
+pub fun EncodeContentHeaderInto(out: List[U8], classId: U16, bodySize: U64, props: BasicProperties) -> Unit ! AmqpError {
+	PushU16BE(out, classId)
+	PushU16BE(out, 0 as U16)
+	PushU64BE(out, bodySize)
+	let flags = props.Flags()
+	PushU16BE(out, flags)
+	if let .Some(v) = props.contentType {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.contentEncoding {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.headers {
+		try EncodeFieldTableInto(out, v, 0)
+	}
+	if let .Some(v) = props.deliveryMode {
+		out.Push(v)
+	}
+	if let .Some(v) = props.priority {
+		out.Push(v)
+	}
+	if let .Some(v) = props.correlationId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.replyTo {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.expiration {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.messageId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.timestamp {
+		PushU64BE(out, v)
+	}
+	if let .Some(v) = props.msgType {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.userId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.appId {
+		try EncodeShortString(out, v)
+	}
+	if let .Some(v) = props.clusterId {
+		try EncodeShortString(out, v)
+	}
+	.Ok(.())
+}
+
+/// Encodes a Content Header payload for `classId` (typically `60` for Basic), `bodySize`, and `props`.
+pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties) -> List[U8] ! AmqpError {
+	let out: List[U8] = []
+	try EncodeContentHeaderInto(out, classId, bodySize, props)
+	.Ok(out)
+}
+
+/// Decodes an AMQP 0-9-1 Content Header frame payload.
+pub fun DecodeContentHeader(payload: List[U8]) -> ContentHeader ! AmqpError {
+	let clsRes = try ReadU16BEAt(payload, 0)
+	let wRes = try ReadU16BEAt(payload, clsRes.1)
+	let szRes = try ReadU64BEAt(payload, wRes.1)
+	let flRes = try ReadU16BEAt(payload, szRes.1)
+	let flags = flRes.0
+	var pos = flRes.1
+
+	// Consume any continuation flag words (bit 0 set) per AMQP 0-9-1 section 4.2.6.1.
+	var curFlags = flags
+	for curFlags & 0x0001 as U16 != 0 as U16 {
+		let nextFl = try ReadU16BEAt(payload, pos)
+		curFlags = nextFl.0
+		pos = nextFl.1
+	}
+
+	var props = BasicProperties.Empty()
+	if flags & PROP_CONTENT_TYPE != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.contentType = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CONTENT_ENCODING != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.contentEncoding = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_HEADERS != 0 as U16 {
+		let r = try DecodeFieldTableAt(payload, pos, 0)
+		props.headers = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_DELIVERY_MODE != 0 as U16 {
+		let r = try ReadU8At(payload, pos)
+		props.deliveryMode = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_PRIORITY != 0 as U16 {
+		let r = try ReadU8At(payload, pos)
+		props.priority = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CORRELATION_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.correlationId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_REPLY_TO != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.replyTo = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_EXPIRATION != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.expiration = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_MESSAGE_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.messageId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_TIMESTAMP != 0 as U16 {
+		let r = try ReadU64BEAt(payload, pos)
+		props.timestamp = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_TYPE != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.msgType = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_USER_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.userId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_APP_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.appId = .Some(r.0)
+		pos = r.1
+	}
+	if flags & PROP_CLUSTER_ID != 0 as U16 {
+		let r = try DecodeShortString(payload, pos)
+		props.clusterId = .Some(r.0)
+		pos = r.1
+	}
+
+	.Ok(ContentHeader{
+		classId: clsRes.0
+		weight: wRes.0
+		bodySize: szRes.0
+		properties: props
+	})
+}

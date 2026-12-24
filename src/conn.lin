@@ -1,0 +1,407 @@
+//! High-level AMQP 0-9-1 connection (`AmqpConn`) handshake, channel
+//! multiplexing, heartbeat, and graceful shutdown.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+pub struct AmqpConn {
+	state: ^AmqpConnState
+}
+
+def AmqpConn {
+	// --- High-Level Connection (`AmqpConn`) ---
+
+	/// A live AMQP 0-9-1 client connection over a plaintext or TLS 1.3 transport.
+
+	/// Connects to an AMQP 0-9-1 broker using `config` and completes the full
+	/// `Start` / `StartOk` (SASL PLAIN) / `Tune` / `TuneOk` / `Open` / `OpenOk` handshake.
+	pub fun Connect(config: AmqpConfig) -> AmqpConn ! AmqpError {
+		let transport = try ConnectTransport(config)
+		AmqpConn.FromTransport(transport, config)
+	}
+
+	/// Parses an AMQP URI (`amqp://user:pass@host:5672/vhost`) and connects to the broker.
+
+	pub fun ConnectUrl(url: String) -> AmqpConn ! AmqpError {
+		let cfg = try ParseAmqpUrl(url)
+		AmqpConn.Connect(cfg)
+	}
+
+	/// Runs the AMQP 0-9-1 connection handshake over an already-connected plaintext `TcpStream`.
+
+	pub fun FromStream(stream: net.TcpStream, config: AmqpConfig) -> AmqpConn ! AmqpError {
+		AmqpConn.FromTransport(.Plain(stream), config)
+	}
+
+	/// Runs the AMQP 0-9-1 connection handshake over an established `Transport`
+	/// (plaintext or TLS 1.3). Used for pre-negotiated TLS streams.
+
+	pub fun FromTransport(stream: Transport, config: AmqpConfig) -> AmqpConn ! AmqpError {
+		let emptyBuf: List[U8] = []
+		let emptyQueues: List[ChannelFrameQueue] = []
+		let emptyChannels: Set[I64] = []
+		let st = box AmqpConnState{
+			stream: stream
+			readBuf: emptyBuf
+			readPos: 0
+			config: config
+			channelMax: config.channelMax
+			frameMax: EffectiveFrameMax(config.frameMax) as U32
+			heartbeat: config.heartbeat
+			nextChannelId: 1 as U16
+			serverProperties: FieldTable.New()
+			closed: false
+			closeError: .None
+			channels: emptyChannels
+			lock: NewConnLock()
+			pendingQueues: emptyQueues
+		}
+
+		// 1. Send protocol header AMQP\x00\x00\x09\x01.
+		if let .Err(e) = SendAllBytes((*st).stream, EncodeProtocolHeader()) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 2. Receive Connection.Start on channel 0.
+		let startFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if startFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.Start method frame"))
+		}
+		let startMethod = match DecodeMethod(startFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match startMethod {
+			.ConnectionStart(s) => {
+				(*st).serverProperties = s.serverProperties
+			}
+			.ConnectionClose(c) => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.Start during handshake"))
+			}
+		}
+
+		// 3. Send Connection.StartOk with PLAIN SASL response.
+		let startOk = AmqpMethod.ConnectionStartOk(ConnectionStartOkArgs{
+			clientProperties: BuildClientProperties(config)
+			mechanism: "PLAIN"
+			response: EncodePlainSaslResponse(config.user, config.password)
+			locale: config.locale
+		})
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, startOk) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 4. Receive Connection.Tune (or Connection.Close on authentication failure).
+		let tuneFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if tuneFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.Tune method frame"))
+		}
+		let tuneMethod = match DecodeMethod(tuneFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match tuneMethod {
+			.ConnectionTune(t) => {
+				let cMax = NegotiateU16(t.channelMax, config.channelMax)
+				let clientFrameMax = EffectiveFrameMax(config.frameMax) as U32
+				var fMax = NegotiateU32(t.frameMax, clientFrameMax)
+				if fMax < MIN_FRAME_MAX {
+					fMax = MIN_FRAME_MAX
+				}
+				if fMax > MAX_FRAME_MAX {
+					fMax = MAX_FRAME_MAX
+				}
+				let hb = NegotiateU16(t.heartbeat, config.heartbeat)
+				(*st).channelMax = cMax
+				(*st).frameMax = fMax
+				(*st).heartbeat = hb
+			}
+			.ConnectionClose(c) => {
+				if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+					_ = SendAllBytes((*st).stream, EncodeFrame(okFrame))
+				}
+				ForceCloseConn(st)
+				if c.replyCode == REPLY_ACCESS_REFUSED {
+					return .Err(AmqpError.Auth(c.replyText))
+				}
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.Tune during handshake"))
+			}
+		}
+
+		// 5. Send Connection.TuneOk and Connection.Open.
+		let tuneOk = AmqpMethod.ConnectionTuneOk(ConnectionTuneOkArgs{
+			channelMax: (*st).channelMax
+			frameMax: (*st).frameMax
+			heartbeat: (*st).heartbeat
+		})
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, tuneOk) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+		let openReq = AmqpMethod.ConnectionOpen(ConnectionOpenArgs{ virtualHost: config.vhost })
+		if let .Err(e) = SendMethodRaw(st, 0 as U16, openReq) {
+			ForceCloseConn(st)
+			return .Err(e)
+		}
+
+		// 6. Receive Connection.OpenOk.
+		let openOkFrame = match ReadNextFrameForChannel(st, 0 as U16) {
+			.Ok(f) => f
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		if openOkFrame.frameType != .Method {
+			ForceCloseConn(st)
+			return .Err(AmqpError.Protocol("amqp: expected Connection.OpenOk method frame"))
+		}
+		let openOkMethod = match DecodeMethod(openOkFrame.payload) {
+			.Ok(m) => m
+			.Err(e) => {
+				ForceCloseConn(st)
+				return .Err(e)
+			}
+		}
+		match openOkMethod {
+			.ConnectionOpenOk(_) => {}
+			.ConnectionClose(c) => {
+				if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+					_ = SendAllBytes((*st).stream, EncodeFrame(okFrame))
+				}
+				ForceCloseConn(st)
+				return .Err(AmqpError.ConnectionClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ForceCloseConn(st)
+				return .Err(AmqpError.Protocol("amqp: expected Connection.OpenOk during handshake"))
+			}
+		}
+
+		.Ok(AmqpConn{ state: st })
+	}
+
+	/// Opens a new AMQP 0-9-1 channel on this connection (`Channel.Open` / `Channel.OpenOk`).
+
+	pub fun OpenChannel(self) -> AmqpChannel ! AmqpError {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		if (*conn).closed {
+			return .Err(AmqpError.Client("amqp: cannot open channel on closed connection"))
+		}
+		let chId = try AllocateChannelId(conn)
+
+		if let .Err(e) = SendMethodRaw(conn, chId, .ChannelOpen(ChannelOpenArgs{ reserved1: "" })) {
+			ReleaseChannelId(conn, chId)
+			return .Err(e)
+		}
+		let f = match ReadNextFrameForChannel(conn, chId) {
+			.Ok(frame) => frame
+			.Err(e) => {
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
+		if f.frameType != .Method {
+			ReleaseChannelId(conn, chId)
+			return .Err(AmqpError.Protocol("amqp: expected Channel.OpenOk method frame"))
+		}
+		let m = match DecodeMethod(f.payload) {
+			.Ok(method) => method
+			.Err(e) => {
+				ReleaseChannelId(conn, chId)
+				return .Err(e)
+			}
+		}
+		match m {
+			.ChannelOpenOk(_) => {}
+			.ChannelClose(c) => {
+				_ = SendMethodRaw(conn, chId, .ChannelCloseOk)
+				ReleaseChannelId(conn, chId)
+				return .Err(AmqpError.ChannelClosed(c.replyCode, c.replyText, c.classId, c.methodId))
+			}
+			_ => {
+				ReleaseChannelId(conn, chId)
+				return .Err(AmqpError.Protocol("amqp: unexpected response to Channel.Open"))
+			}
+		}
+
+		let emptyDeliv: List[Delivery] = []
+		let emptyRet: List[ReturnedMessage] = []
+		let emptyConf: List[PublisherConfirm] = []
+		let chState = box AmqpChannelState{
+			channelId: chId
+			closed: false
+			confirmMode: false
+			nextPublishSeqNo: 0 as U64
+			deliveries: emptyDeliv
+			deliveryHead: 0
+			returns: emptyRet
+			confirms: emptyConf
+			confirmHead: 0
+		}
+		.Ok(AmqpChannel{ conn: conn; state: chState })
+	}
+
+	/// Sends an AMQP 0-9-1 Heartbeat frame on channel 0.
+
+	pub fun SendHeartbeat(self) -> Unit ! AmqpError {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		if (*conn).closed {
+			return .Err(AmqpError.Client("amqp: connection is closed"))
+		}
+		SendAllBytes((*conn).stream, EncodeHeartbeatFrame())
+	}
+
+	/// Gracefully closes the AMQP connection (`Connection.Close` / `Connection.CloseOk`).
+
+	pub fun Close(self) -> Unit ! AmqpError {
+		self.CloseWithReply(REPLY_SUCCESS, "Normal shutdown")
+	}
+
+	/// Gracefully closes the AMQP connection with an explicit reply code and reason text.
+
+	pub fun CloseWithReply(self, replyCode: U16, replyText: String) -> Unit ! AmqpError {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		if (*conn).closed { return .Ok(.()) }
+		let closeReq = AmqpMethod.ConnectionClose(ConnectionCloseArgs{
+			replyCode: replyCode
+			replyText: replyText
+			classId: 0 as U16
+			methodId: 0 as U16
+		})
+		if let .Err(e) = SendMethodRaw(conn, 0 as U16, closeReq) {
+			ForceCloseConn(conn)
+			return .Err(e)
+		}
+		// Drain frames until Connection.CloseOk (or peer EOF).
+		for {
+			let f = match ReadOneFrameFromWire(conn) {
+				.Ok(frame) => frame
+				.Err(_) => {
+					ForceCloseConn(conn)
+					return .Ok(.())
+				}
+			}
+			if f.channel == 0 as U16 && f.frameType == .Method {
+				if let .Ok(m) = DecodeMethod(f.payload) {
+					match m {
+						.ConnectionCloseOk => {
+							ForceCloseConn(conn)
+							return .Ok(.())
+						}
+						.ConnectionClose(_) => {
+							if let .Ok(okFrame) = EncodeMethodFrame(0 as U16, .ConnectionCloseOk) {
+								_ = SendAllBytes((*conn).stream, EncodeFrame(okFrame))
+							}
+							ForceCloseConn(conn)
+							return .Ok(.())
+						}
+						_ => {}
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Returns `true` if this connection has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).closed
+	}
+
+	/// Returns the negotiated maximum channel count (`channel-max`).
+
+	pub fun ChannelMax(self) -> U16 {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).channelMax
+	}
+
+	/// Returns the negotiated maximum frame size in bytes (`frame-max`).
+
+	pub fun FrameMax(self) -> U32 {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).frameMax
+	}
+
+	/// Returns the negotiated heartbeat interval in seconds.
+
+	pub fun Heartbeat(self) -> U16 {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).heartbeat
+	}
+
+	/// Returns the `server-properties` table advertised in `Connection.Start`.
+
+	pub fun ServerProperties(self) -> FieldTable {
+		let conn = self.state
+		LockConn(conn)
+		defer {
+			UnlockConn(conn)
+		}
+		(*conn).serverProperties
+	}
+}

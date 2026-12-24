@@ -1,0 +1,354 @@
+//! AMQP 0-9-1 binary method payload decoder.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+fun HasBit(bits: U8, mask: U8) -> Bool {
+	bits & mask != 0 as U8
+}
+
+/// Decodes a method frame payload (`class-id`, `method-id`, arguments) into an `AmqpMethod`.
+pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
+	let clsRes = try ReadU16BEAt(payload, 0)
+	let mthRes = try ReadU16BEAt(payload, clsRes.1)
+	let classId = clsRes.0
+	let methodId = mthRes.0
+	let pos = mthRes.1
+
+	if classId == CLASS_CONNECTION {
+		if methodId == METHOD_CONNECTION_START {
+			let maj = try ReadU8At(payload, pos)
+			let min = try ReadU8At(payload, maj.1)
+			let props = try DecodeFieldTableAt(payload, min.1, 0)
+			let mechs = try DecodeLongString(payload, props.1)
+			let locs = try DecodeLongString(payload, mechs.1)
+			return .Ok(.ConnectionStart(ConnectionStartArgs{
+				versionMajor: maj.0
+				versionMinor: min.0
+				serverProperties: props.0
+				mechanisms: mechs.0
+				locales: locs.0
+			}))
+		}
+		if methodId == METHOD_CONNECTION_START_OK {
+			let props = try DecodeFieldTableAt(payload, pos, 0)
+			let mech = try DecodeShortString(payload, props.1)
+			let resp = try DecodeLongString(payload, mech.1)
+			let loc = try DecodeShortString(payload, resp.1)
+			return .Ok(.ConnectionStartOk(ConnectionStartOkArgs{
+				clientProperties: props.0
+				mechanism: mech.0
+				response: resp.0
+				locale: loc.0
+			}))
+		}
+		if methodId == METHOD_CONNECTION_TUNE {
+			let cmax = try ReadU16BEAt(payload, pos)
+			let fmax = try ReadU32BEAt(payload, cmax.1)
+			let hb = try ReadU16BEAt(payload, fmax.1)
+			return .Ok(.ConnectionTune(ConnectionTuneArgs{ channelMax: cmax.0; frameMax: fmax.0; heartbeat: hb.0 }))
+		}
+		if methodId == METHOD_CONNECTION_TUNE_OK {
+			let cmax = try ReadU16BEAt(payload, pos)
+			let fmax = try ReadU32BEAt(payload, cmax.1)
+			let hb = try ReadU16BEAt(payload, fmax.1)
+			return .Ok(.ConnectionTuneOk(ConnectionTuneOkArgs{ channelMax: cmax.0; frameMax: fmax.0; heartbeat: hb.0 }))
+		}
+		if methodId == METHOD_CONNECTION_OPEN {
+			let vh = try DecodeShortString(payload, pos)
+			let r1 = try DecodeShortString(payload, vh.1)
+			_ = try ReadU8At(payload, r1.1)
+			return .Ok(.ConnectionOpen(ConnectionOpenArgs{ virtualHost: vh.0 }))
+		}
+		if methodId == METHOD_CONNECTION_OPEN_OK {
+			let r1 = try DecodeShortString(payload, pos)
+			return .Ok(.ConnectionOpenOk(ConnectionOpenOkArgs{ reserved1: r1.0 }))
+		}
+		if methodId == METHOD_CONNECTION_CLOSE {
+			let code = try ReadU16BEAt(payload, pos)
+			let text = try DecodeShortString(payload, code.1)
+			let cid = try ReadU16BEAt(payload, text.1)
+			let mid = try ReadU16BEAt(payload, cid.1)
+			return .Ok(.ConnectionClose(ConnectionCloseArgs{
+				replyCode: code.0
+				replyText: text.0
+				classId: cid.0
+				methodId: mid.0
+			}))
+		}
+		if methodId == METHOD_CONNECTION_CLOSE_OK { return .Ok(.ConnectionCloseOk) }
+		if methodId == METHOD_CONNECTION_BLOCKED {
+			let reason = try DecodeShortString(payload, pos)
+			return .Ok(.ConnectionBlocked(ConnectionBlockedArgs{ reason: reason.0 }))
+		}
+		if methodId == METHOD_CONNECTION_UNBLOCKED { return .Ok(.ConnectionUnblocked) }
+	}
+
+	if classId == CLASS_CHANNEL {
+		if methodId == METHOD_CHANNEL_OPEN {
+			let r1 = try DecodeShortString(payload, pos)
+			return .Ok(.ChannelOpen(ChannelOpenArgs{ reserved1: r1.0 }))
+		}
+		if methodId == METHOD_CHANNEL_OPEN_OK {
+			let r1 = try DecodeLongString(payload, pos)
+			return .Ok(.ChannelOpenOk(ChannelOpenOkArgs{ reserved1: r1.0 }))
+		}
+		if methodId == METHOD_CHANNEL_CLOSE {
+			let code = try ReadU16BEAt(payload, pos)
+			let text = try DecodeShortString(payload, code.1)
+			let cid = try ReadU16BEAt(payload, text.1)
+			let mid = try ReadU16BEAt(payload, cid.1)
+			return .Ok(.ChannelClose(ChannelCloseArgs{
+				replyCode: code.0
+				replyText: text.0
+				classId: cid.0
+				methodId: mid.0
+			}))
+		}
+		if methodId == METHOD_CHANNEL_CLOSE_OK { return .Ok(.ChannelCloseOk) }
+	}
+
+	if classId == CLASS_EXCHANGE {
+		if methodId == METHOD_EXCHANGE_DECLARE {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let ex = try DecodeShortString(payload, r1.1)
+			let kind = try DecodeShortString(payload, ex.1)
+			let bits = try ReadU8At(payload, kind.1)
+			let args = try DecodeFieldTableAt(payload, bits.1, 0)
+			return .Ok(.ExchangeDeclare(ExchangeDeclareArgs{
+				exchange: ex.0
+				kind: kind.0
+				passive: HasBit(bits.0, 0x01 as U8)
+				durable: HasBit(bits.0, 0x02 as U8)
+				autoDelete: HasBit(bits.0, 0x04 as U8)
+				isInternal: HasBit(bits.0, 0x08 as U8)
+				noWait: HasBit(bits.0, 0x10 as U8)
+				arguments: args.0
+			}))
+		}
+		if methodId == METHOD_EXCHANGE_DECLARE_OK { return .Ok(.ExchangeDeclareOk) }
+		if methodId == METHOD_EXCHANGE_DELETE {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let ex = try DecodeShortString(payload, r1.1)
+			let bits = try ReadU8At(payload, ex.1)
+			return .Ok(.ExchangeDelete(ExchangeDeleteArgs{
+				exchange: ex.0
+				ifUnused: HasBit(bits.0, 0x01 as U8)
+				noWait: HasBit(bits.0, 0x02 as U8)
+			}))
+		}
+		if methodId == METHOD_EXCHANGE_DELETE_OK { return .Ok(.ExchangeDeleteOk) }
+	}
+
+	if classId == CLASS_QUEUE {
+		if methodId == METHOD_QUEUE_DECLARE {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let bits = try ReadU8At(payload, q.1)
+			let args = try DecodeFieldTableAt(payload, bits.1, 0)
+			return .Ok(.QueueDeclare(QueueDeclareArgs{
+				queue: q.0
+				passive: HasBit(bits.0, 0x01 as U8)
+				durable: HasBit(bits.0, 0x02 as U8)
+				exclusive: HasBit(bits.0, 0x04 as U8)
+				autoDelete: HasBit(bits.0, 0x08 as U8)
+				noWait: HasBit(bits.0, 0x10 as U8)
+				arguments: args.0
+			}))
+		}
+		if methodId == METHOD_QUEUE_DECLARE_OK {
+			let q = try DecodeShortString(payload, pos)
+			let mc = try ReadU32BEAt(payload, q.1)
+			let cc = try ReadU32BEAt(payload, mc.1)
+			return .Ok(.QueueDeclareOk(QueueDeclareOkArgs{ queue: q.0; messageCount: mc.0; consumerCount: cc.0 }))
+		}
+		if methodId == METHOD_QUEUE_BIND {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let ex = try DecodeShortString(payload, q.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			let bits = try ReadU8At(payload, rk.1)
+			let args = try DecodeFieldTableAt(payload, bits.1, 0)
+			return .Ok(.QueueBind(QueueBindArgs{
+				queue: q.0
+				exchange: ex.0
+				routingKey: rk.0
+				noWait: HasBit(bits.0, 0x01 as U8)
+				arguments: args.0
+			}))
+		}
+		if methodId == METHOD_QUEUE_BIND_OK { return .Ok(.QueueBindOk) }
+		if methodId == METHOD_QUEUE_UNBIND {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let ex = try DecodeShortString(payload, q.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			let args = try DecodeFieldTableAt(payload, rk.1, 0)
+			return .Ok(.QueueUnbind(QueueUnbindArgs{
+				queue: q.0
+				exchange: ex.0
+				routingKey: rk.0
+				arguments: args.0
+			}))
+		}
+		if methodId == METHOD_QUEUE_UNBIND_OK { return .Ok(.QueueUnbindOk) }
+		if methodId == METHOD_QUEUE_PURGE {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let bits = try ReadU8At(payload, q.1)
+			return .Ok(.QueuePurge(QueuePurgeArgs{ queue: q.0; noWait: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_QUEUE_PURGE_OK {
+			let mc = try ReadU32BEAt(payload, pos)
+			return .Ok(.QueuePurgeOk(QueuePurgeOkArgs{ messageCount: mc.0 }))
+		}
+		if methodId == METHOD_QUEUE_DELETE {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let bits = try ReadU8At(payload, q.1)
+			return .Ok(.QueueDelete(QueueDeleteArgs{
+				queue: q.0
+				ifUnused: HasBit(bits.0, 0x01 as U8)
+				ifEmpty: HasBit(bits.0, 0x02 as U8)
+				noWait: HasBit(bits.0, 0x04 as U8)
+			}))
+		}
+		if methodId == METHOD_QUEUE_DELETE_OK {
+			let mc = try ReadU32BEAt(payload, pos)
+			return .Ok(.QueueDeleteOk(QueueDeleteOkArgs{ messageCount: mc.0 }))
+		}
+	}
+
+	if classId == CLASS_BASIC {
+		if methodId == METHOD_BASIC_QOS {
+			let ps = try ReadU32BEAt(payload, pos)
+			let pc = try ReadU16BEAt(payload, ps.1)
+			let bits = try ReadU8At(payload, pc.1)
+			return .Ok(.BasicQos(BasicQosArgs{
+				prefetchSize: ps.0
+				prefetchCount: pc.0
+				global: HasBit(bits.0, 0x01 as U8)
+			}))
+		}
+		if methodId == METHOD_BASIC_QOS_OK { return .Ok(.BasicQosOk) }
+		if methodId == METHOD_BASIC_CONSUME {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let ct = try DecodeShortString(payload, q.1)
+			let bits = try ReadU8At(payload, ct.1)
+			let args = try DecodeFieldTableAt(payload, bits.1, 0)
+			return .Ok(.BasicConsume(BasicConsumeArgs{
+				queue: q.0
+				consumerTag: ct.0
+				noLocal: HasBit(bits.0, 0x01 as U8)
+				noAck: HasBit(bits.0, 0x02 as U8)
+				exclusive: HasBit(bits.0, 0x04 as U8)
+				noWait: HasBit(bits.0, 0x08 as U8)
+				arguments: args.0
+			}))
+		}
+		if methodId == METHOD_BASIC_CONSUME_OK {
+			let ct = try DecodeShortString(payload, pos)
+			return .Ok(.BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: ct.0 }))
+		}
+		if methodId == METHOD_BASIC_CANCEL {
+			let ct = try DecodeShortString(payload, pos)
+			let bits = try ReadU8At(payload, ct.1)
+			return .Ok(.BasicCancel(BasicCancelArgs{ consumerTag: ct.0; noWait: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_BASIC_CANCEL_OK {
+			let ct = try DecodeShortString(payload, pos)
+			return .Ok(.BasicCancelOk(BasicCancelOkArgs{ consumerTag: ct.0 }))
+		}
+		if methodId == METHOD_BASIC_PUBLISH {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let ex = try DecodeShortString(payload, r1.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			let bits = try ReadU8At(payload, rk.1)
+			return .Ok(.BasicPublish(BasicPublishArgs{
+				exchange: ex.0
+				routingKey: rk.0
+				mandatory: HasBit(bits.0, 0x01 as U8)
+				immediate: HasBit(bits.0, 0x02 as U8)
+			}))
+		}
+		if methodId == METHOD_BASIC_RETURN {
+			let code = try ReadU16BEAt(payload, pos)
+			let text = try DecodeShortString(payload, code.1)
+			let ex = try DecodeShortString(payload, text.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			return .Ok(.BasicReturn(BasicReturnArgs{
+				replyCode: code.0
+				replyText: text.0
+				exchange: ex.0
+				routingKey: rk.0
+			}))
+		}
+		if methodId == METHOD_BASIC_DELIVER {
+			let ct = try DecodeShortString(payload, pos)
+			let dt = try ReadU64BEAt(payload, ct.1)
+			let bits = try ReadU8At(payload, dt.1)
+			let ex = try DecodeShortString(payload, bits.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			return .Ok(.BasicDeliver(BasicDeliverArgs{
+				consumerTag: ct.0
+				deliveryTag: dt.0
+				redelivered: HasBit(bits.0, 0x01 as U8)
+				exchange: ex.0
+				routingKey: rk.0
+			}))
+		}
+		if methodId == METHOD_BASIC_GET {
+			let r1 = try ReadU16BEAt(payload, pos)
+			let q = try DecodeShortString(payload, r1.1)
+			let bits = try ReadU8At(payload, q.1)
+			return .Ok(.BasicGet(BasicGetArgs{ queue: q.0; noAck: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_BASIC_GET_OK {
+			let dt = try ReadU64BEAt(payload, pos)
+			let bits = try ReadU8At(payload, dt.1)
+			let ex = try DecodeShortString(payload, bits.1)
+			let rk = try DecodeShortString(payload, ex.1)
+			let mc = try ReadU32BEAt(payload, rk.1)
+			return .Ok(.BasicGetOk(BasicGetOkArgs{
+				deliveryTag: dt.0
+				redelivered: HasBit(bits.0, 0x01 as U8)
+				exchange: ex.0
+				routingKey: rk.0
+				messageCount: mc.0
+			}))
+		}
+		if methodId == METHOD_BASIC_GET_EMPTY {
+			let cid = try DecodeShortString(payload, pos)
+			return .Ok(.BasicGetEmpty(BasicGetEmptyArgs{ clusterId: cid.0 }))
+		}
+		if methodId == METHOD_BASIC_ACK {
+			let dt = try ReadU64BEAt(payload, pos)
+			let bits = try ReadU8At(payload, dt.1)
+			return .Ok(.BasicAck(BasicAckArgs{ deliveryTag: dt.0; multiple: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_BASIC_REJECT {
+			let dt = try ReadU64BEAt(payload, pos)
+			let bits = try ReadU8At(payload, dt.1)
+			return .Ok(.BasicReject(BasicRejectArgs{ deliveryTag: dt.0; requeue: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_BASIC_NACK {
+			let dt = try ReadU64BEAt(payload, pos)
+			let bits = try ReadU8At(payload, dt.1)
+			return .Ok(.BasicNack(BasicNackArgs{
+				deliveryTag: dt.0
+				multiple: HasBit(bits.0, 0x01 as U8)
+				requeue: HasBit(bits.0, 0x02 as U8)
+			}))
+		}
+	}
+
+	if classId == CLASS_CONFIRM {
+		if methodId == METHOD_CONFIRM_SELECT {
+			let bits = try ReadU8At(payload, pos)
+			return .Ok(.ConfirmSelect(ConfirmSelectArgs{ noWait: HasBit(bits.0, 0x01 as U8) }))
+		}
+		if methodId == METHOD_CONFIRM_SELECT_OK { return .Ok(.ConfirmSelectOk) }
+	}
+
+	.Err(AmqpError.Protocol("amqp: unsupported method " + (classId as I64).ToString() + "." + (methodId as I64).ToString()))
+}
