@@ -1,0 +1,312 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+High-level pure-Lin AMQP 0-9-1 (RabbitMQ) client (`AmqpConn` and `AmqpChannel`)
+- `pub struct QueueInfo { pub name: String pub messageCount: U32 pub consumerCount: U32 }`
+- `pub struct Delivery { pub consumerTag: String pub deliveryTag: U64 pub redelivered: Bool pub exchange: String pub routingKey: String pub properties: BasicProperties pub body: List[U8] pub messageCount: U32 }`
+- `pub fun Delivery.BodyString(self) -> String` — Metadata returned by `AmqpChannel.QueueDeclare`.
+- `pub struct ReturnedMessage { pub replyCode: U16 pub replyText: String pub exchange: String pub routingKey: String pub properties: BasicProperties pub body: List[U8] }`
+- `pub fun ReturnedMessage.BodyString(self) -> String` — An unroutable message returned by the broker via `Basic.Return` (when `mandatory = true`).
+- `pub struct PublisherConfirm { pub deliveryTag: U64 pub ack: Bool pub multiple: Bool }`
+- `pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8], frameMax: U32) -> Result[List[U8],AmqpError]` — Encodes `Basic.Publish` + Content Header + Body frames into a single wire buffer
+- `pub struct AmqpConn { /* private fields */ }`
+- `pub fun AmqpConn.Connect(config: AmqpConfig) -> Result[AmqpConn,AmqpError]` — A live AMQP 0-9-1 client connection over a plaintext or TLS 1.3 transport.
+- `pub fun AmqpConn.ConnectUrl(url: String) -> Result[AmqpConn,AmqpError]` — Parses an AMQP URI (`amqp://user:pass@host:5672/vhost`) and connects to the broker.
+- `pub fun AmqpConn.FromStream(stream: net.TcpStream, config: AmqpConfig) -> Result[AmqpConn,AmqpError]` — Runs the AMQP 0-9-1 connection handshake over an already-connected plaintext `TcpStream`.
+- `pub fun AmqpConn.FromTransport(stream: Transport, config: AmqpConfig) -> Result[AmqpConn,AmqpError]` — Runs the AMQP 0-9-1 connection handshake over an established `Transport`
+- `pub fun AmqpConn.OpenChannel(self) -> Result[AmqpChannel,AmqpError]` — Opens a new AMQP 0-9-1 channel on this connection (`Channel.Open` / `Channel.OpenOk`).
+- `pub fun AmqpConn.SendHeartbeat(self) -> Result[Unit,AmqpError]` — Sends an AMQP 0-9-1 Heartbeat frame on channel 0.
+- `pub fun AmqpConn.Close(self) -> Result[Unit,AmqpError]` — Gracefully closes the AMQP connection (`Connection.Close` / `Connection.CloseOk`).
+- `pub fun AmqpConn.CloseWithReply(self, replyCode: U16, replyText: String) -> Result[Unit,AmqpError]` — Gracefully closes the AMQP connection with an explicit reply code and reason text.
+- `pub fun AmqpConn.IsClosed(self) -> Bool` — Returns `true` if this connection has been closed.
+- `pub fun AmqpConn.ChannelMax(self) -> U16` — Returns the negotiated maximum channel count (`channel-max`).
+- `pub fun AmqpConn.FrameMax(self) -> U32` — Returns the negotiated maximum frame size in bytes (`frame-max`).
+- `pub fun AmqpConn.Heartbeat(self) -> U16` — Returns the negotiated heartbeat interval in seconds.
+- `pub fun AmqpConn.ServerProperties(self) -> FieldTable` — Returns the `server-properties` table advertised in `Connection.Start`.
+- `pub struct AmqpChannel { /* private fields */ }`
+- `pub fun AmqpChannel.ChannelId(self) -> U16` — Returns this channel's AMQP channel number (`>= 1`).
+- `pub fun AmqpChannel.IsClosed(self) -> Bool` — Returns `true` if this channel or its parent connection is closed.
+- `pub fun AmqpChannel.IsConfirmMode(self) -> Bool` — Returns `true` if RabbitMQ publisher confirm mode has been enabled via `ConfirmSelect`.
+- `pub fun AmqpChannel.ExchangeDeclare(self, name: String, kind: String, durable: Bool, autoDelete: Bool, isInternal: Bool, passive: Bool, args: FieldTable) -> Result[Unit,AmqpError]` — Declares an exchange (`Exchange.Declare` / `Exchange.DeclareOk`).
+- `pub fun AmqpChannel.ExchangeDelete(self, name: String, ifUnused: Bool) -> Result[Unit,AmqpError]` — Deletes an exchange (`Exchange.Delete` / `Exchange.DeleteOk`).
+- `pub fun AmqpChannel.QueueDeclare(self, name: String, durable: Bool, exclusive: Bool, autoDelete: Bool, passive: Bool, args: FieldTable) -> Result[QueueInfo,AmqpError]` — Declares a queue (`Queue.Declare` / `Queue.DeclareOk`) and returns its `QueueInfo`.
+- `pub fun AmqpChannel.QueueBind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Result[Unit,AmqpError]` — Binds `queue` to `exchange` with `routingKey` (`Queue.Bind` / `Queue.BindOk`).
+- `pub fun AmqpChannel.QueueUnbind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Result[Unit,AmqpError]` — Unbinds `queue` from `exchange` with `routingKey` (`Queue.Unbind` / `Queue.UnbindOk`).
+- `pub fun AmqpChannel.QueuePurge(self, queue: String) -> Result[U32,AmqpError]` — Purges all ready messages from `queue` (`Queue.Purge` / `Queue.PurgeOk`), returning the count removed.
+- `pub fun AmqpChannel.QueueDelete(self, queue: String, ifUnused: Bool, ifEmpty: Bool) -> Result[U32,AmqpError]` — Deletes `queue` (`Queue.Delete` / `Queue.DeleteOk`), returning the number of purged messages.
+- `pub fun AmqpChannel.Qos(self, prefetchCount: U16, prefetchSize: U32, global: Bool) -> Result[Unit,AmqpError]` — Configures channel quality-of-service prefetch limits (`Basic.Qos` / `Basic.QosOk`).
+- `pub fun AmqpChannel.ConfirmSelect(self) -> Result[Unit,AmqpError]` — Enables RabbitMQ publisher confirms on this channel (`Confirm.Select` / `Confirm.SelectOk`).
+- `pub fun AmqpChannel.PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Result[U64,AmqpError]`
+- `pub fun AmqpChannel.WaitForConfirm(self, targetSeqNo: U64) -> Result[PublisherConfirm,AmqpError]` — Waits for the broker's publisher confirmation (`Basic.Ack` or `Basic.Nack`) covering `targetSeqNo`.
+- `pub fun AmqpChannel.Publish(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Result[Unit,AmqpError]` — Publishes a message with `props` and `body` to `exchange` / `routingKey`.
+- `pub fun AmqpChannel.BasicGet(self, queue: String, noAck: Bool) -> Result[Option[Delivery],AmqpError]` — Synchronously fetches a single message from `queue` (`Basic.Get`).
+- `pub fun AmqpChannel.BasicConsume(self, queue: String, consumerTag: String, noLocal: Bool, noAck: Bool, exclusive: Bool, args: FieldTable) -> Result[String,AmqpError]` — Registers a consumer on `queue` (`Basic.Consume` / `Basic.ConsumeOk`) and returns
+- `pub fun AmqpChannel.BasicCancel(self, consumerTag: String) -> Result[String,AmqpError]` — Cancels an active consumer (`Basic.Cancel` / `Basic.CancelOk`).
+- `pub fun AmqpChannel.NextDelivery(self) -> Result[Delivery,AmqpError]` — Blocks until the next `Basic.Deliver` message arrives on this channel and returns it.
+- `pub fun AmqpChannel.Ack(self, deliveryTag: U64, multiple: Bool) -> Result[Unit,AmqpError]` — Acknowledges one or multiple delivered messages (`Basic.Ack`).
+- `pub fun AmqpChannel.Nack(self, deliveryTag: U64, multiple: Bool, requeue: Bool) -> Result[Unit,AmqpError]` — Negatively acknowledges one or multiple delivered messages (`Basic.Nack`, RabbitMQ extension).
+- `pub fun AmqpChannel.Reject(self, deliveryTag: U64, requeue: Bool) -> Result[Unit,AmqpError]` — Rejects a single delivered message (`Basic.Reject`).
+- `pub fun AmqpChannel.TakeReturnedMessages(self) -> List[ReturnedMessage]` — Drains and returns any asynchronous `Basic.Return` messages received on this channel.
+- `pub fun AmqpChannel.Close(self) -> Result[Unit,AmqpError]` — Gracefully closes this channel (`Channel.Close` / `Channel.CloseOk`).
+- `pub fun AmqpChannel.CloseWithReply(self, replyCode: U16, replyText: String) -> Result[Unit,AmqpError]` — Gracefully closes this channel with an explicit reply code and reason text.
+- `pub const AMQP_PROTO_MAJOR: U8` — AMQP 0-9-1 protocol major version (`0`).
+- `pub const AMQP_PROTO_MINOR: U8` — AMQP 0-9-1 protocol minor version (`9`).
+- `pub const AMQP_PROTO_REVISION: U8` — AMQP 0-9-1 protocol revision (`1`).
+- `pub const FRAME_METHOD: U8` — Wire frame type: Method frame (`1`).
+- `pub const FRAME_HEADER: U8` — Wire frame type: Content Header frame (`2`).
+- `pub const FRAME_BODY: U8` — Wire frame type: Content Body frame (`3`).
+- `pub const FRAME_HEARTBEAT: U8` — Wire frame type: Heartbeat frame (`8`).
+- `pub const FRAME_END: U8` — Mandatory AMQP 0-9-1 frame-end octet (`0xCE`).
+- `pub const FRAME_OVERHEAD: I64` — Per-frame wire overhead: 1-byte type + 2-byte channel + 4-byte size + 1-byte `0xCE` end.
+- `pub const MIN_FRAME_MAX: U32` — Minimum negotiated `frame-max` permitted by the AMQP 0-9-1 specification (4096 bytes).
+- `pub const DEFAULT_FRAME_MAX: U32` — Default `frame-max` matching RabbitMQ's default (131072 bytes = 128 KiB).
+- `pub const MAX_FRAME_MAX: U32` — Hard upper bound on accepted/negotiated `frame-max` (16 MiB = 16,777,216 bytes).
+- `pub const PROP_CONTENT_TYPE: U16` — BasicProperties bitmask flags (bits 15..2 in wire order).
+- `pub const PROP_CONTENT_ENCODING: U16` — BasicProperties bitmask flags (bits 15..2 in wire order).
+- `pub const PROP_HEADERS: U16` — BasicProperties bitmask flags (bits 15..2 in wire order).
+- `pub const PROP_DELIVERY_MODE: U16` — BasicProperties bitmask flags (bits 15..2 in wire order).
+- `pub const PROP_PRIORITY: U16`
+- `pub const PROP_CORRELATION_ID: U16`
+- `pub const PROP_REPLY_TO: U16`
+- `pub const PROP_EXPIRATION: U16`
+- `pub const PROP_MESSAGE_ID: U16`
+- `pub const PROP_TIMESTAMP: U16`
+- `pub const PROP_TYPE: U16`
+- `pub const PROP_USER_ID: U16`
+- `pub const PROP_APP_ID: U16`
+- `pub const PROP_CLUSTER_ID: U16`
+- `pub const DELIVERY_MODE_TRANSIENT: U8` — Delivery mode constants for `BasicProperties.deliveryMode`.
+- `pub const DELIVERY_MODE_PERSISTENT: U8` — Delivery mode constants for `BasicProperties.deliveryMode`.
+- `pub fun AppendStringBytes(dst: List[U8], s: String)` — Appends the raw bytes of `s` into `dst`.
+- `pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String` — Converts `bytes[start..end]` into a `String`, preserving all octets (`0x00..0xFF`).
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Converts a raw byte list into a `String`, preserving all octets (`0x00..0xFF`).
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts a `String` into a `List[U8]` containing its raw bytes.
+- `pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool` — Returns `true` if two byte lists have identical length and contents.
+- `pub fun EffectiveFrameMax(frameMax: U32) -> I64` — Resolves a negotiated/provided `frame-max` into the effective wire frame byte limit.
+- `pub fun F32ToBits(v: F32) -> U32` — Reinterprets an IEEE-754 `F32` as its raw 32-bit unsigned integer bit pattern.
+- `pub fun F32FromBits(bits: U32) -> F32` — Reinterprets a raw 32-bit unsigned integer bit pattern as an IEEE-754 `F32`.
+- `pub fun F64ToBits(v: F64) -> U64` — Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
+- `pub fun F64FromBits(bits: U64) -> F64` — Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
+- `pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Result[Unit,AmqpError]` — Overwrites a big-endian `U32` at byte offset `off` in an existing buffer `buf`.
+- `pub fun EncodeProtocolHeader() -> List[U8]` — Returns the 8-byte AMQP 0-9-1 protocol header (`AMQP\x00\x00\x09\x01`).
+- `pub fun ValidateProtocolHeader(data: List[U8]) -> Bool` — Validates that `data` starts with the exact 8-byte AMQP 0-9-1 protocol header.
+- `pub enum FrameType { Method Header Body Heartbeat }` — AMQP 0-9-1 wire frame kind.
+- `pub fun FrameType.ToU8(self) -> U8` — Converts a `FrameType` into its wire octet (`1`, `2`, `3`, or `8`).
+- `pub fun FrameType.FromU8(raw: U8) -> Result[FrameType,AmqpError]` — Parses a wire frame type octet into a `FrameType`.
+- `pub struct Frame { pub frameType: FrameType pub channel: U16 pub payload: List[U8] }` — A decoded or outbound AMQP 0-9-1 wire frame.
+- `pub fun PushFrameHeader(out: List[U8], frameType: FrameType, channel: U16, payloadLen: I64)` — Encodes a single `Frame` with its 7-byte header and trailing `0xCE` frame-end marker.
+- `pub fun EncodeFrameInto(out: List[U8], frame: Frame)` — Appends the wire encoding of `frame` (header + payload + `0xCE` frame-end) directly into `out`.
+- `pub fun EncodeFrame(frame: Frame) -> List[U8]` — Encodes `frame` into a new wire byte list.
+- `pub fun EncodeFrameIntoWithMax(out: List[U8], frame: Frame, frameMax: U32) -> Result[Unit,AmqpError]` — Appends the wire encoding of `frame` into `out`, rejecting frames whose wire size
+- `pub fun EncodeFrameWithMax(frame: Frame, frameMax: U32) -> Result[List[U8],AmqpError]` — Encodes `frame` into a new wire byte list, rejecting frames larger than `frameMax`.
+- `pub fun EncodeHeartbeatFrame() -> List[U8]` — Encodes the 8-byte AMQP 0-9-1 Heartbeat frame on channel 0.
+- `pub fun DecodeFrame(buf: List[U8], offset: I64) -> Result[Option[AnonPos(Frame,I64)],AmqpError]` — Incrementally decodes one AMQP 0-9-1 frame starting at `offset` in `buf`.
+- `pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> Result[Option[AnonPos(Frame,I64)],AmqpError]` — Incrementally decodes one AMQP 0-9-1 frame using an explicit `frameMax` byte limit.
+- `pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameMax: U32)` — Appends a `FrameType.Body` frame header for `payloadLen` bytes of `body` directly into `out`,
+- `pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Frame]` — Splits a message body into one or more `FrameType.Body` frames respecting `frameMax`.
+- `pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> Result[List[U8],AmqpError]` — Reassembles a sequence of `FrameType.Body` frames and validates the total size against `expectedSize`.
+- `pub fun EncodeShortString(buf: List[U8], s: String) -> Result[Unit,AmqpError]` — Encodes an AMQP 0-9-1 `short-string` (1-byte length <= 255 + bytes).
+- `pub fun DecodeShortString(buf: List[U8], offset: I64) -> Result[AnonPos(String,I64),AmqpError]` — Decodes an AMQP 0-9-1 `short-string` starting at `offset`.
+- `pub fun EncodeLongString(buf: List[U8], s: String)` — Encodes an AMQP 0-9-1 `long-string` (4-byte big-endian length + bytes).
+- `pub fun EncodeLongBytes(buf: List[U8], bs: List[U8])` — Encodes raw bytes as an AMQP 0-9-1 `long-string`.
+- `pub fun DecodeLongString(buf: List[U8], offset: I64) -> Result[AnonPos(String,I64),AmqpError]` — Decodes an AMQP 0-9-1 `long-string` starting at `offset`.
+- `pub fun DecodeLongBytes(buf: List[U8], offset: I64) -> Result[AnonPos(List[U8],I64),AmqpError]` — Decodes an AMQP 0-9-1 `long-string` into raw bytes starting at `offset`.
+- `pub enum FieldValue { Bool(Bool) I8(I8) U8(U8) I16(I16) U16(U16) I32(I32) U32(U32) I64(I64) F32(F32) F64(F64) LongString(String) ByteArray(List[U8]) Decimal(U8, I32) FieldArray(List[FieldValue]) Timestamp(U64) FieldTable(FieldTable) Void }` — A typed value inside an AMQP 0-9-1 `FieldTable` or `FieldArray`.
+- `pub struct FieldEntry { pub key: String pub value: FieldValue }` — A single key-value entry in a `FieldTable`.
+- `pub struct FieldTable { pub entries: List[FieldEntry] }` — Ordered AMQP 0-9-1 key-value field table (used for headers, server/client properties, and arguments).
+- `pub fun FieldTable.New() -> FieldTable` — Creates an empty `FieldTable`.
+- `pub fun FieldTable.Len(self) -> I64` — Returns the number of entries in this table.
+- `pub fun FieldTable.IsEmpty(self) -> Bool` — Returns `true` if this table has no entries.
+- `pub fun FieldTable.Set(var self, key: String, value: FieldValue)` — Inserts or updates `key` with `value`.
+- `pub fun FieldTable.Get(self, key: String) -> Option[FieldValue]` — Looks up `key` in this table.
+- `pub fun FieldTable.Has(self, key: String) -> Bool` — Returns `true` if `key` is present in this table.
+- `pub fun FieldTable.Remove(var self, key: String) -> Bool` — Removes `key` from this table if present, returning `true` when removed.
+- `pub fun FieldTable.GetString(self, key: String) -> Option[String]` — Returns the `LongString` value for `key`, if present and of that variant.
+- `pub fun FieldTable.GetBool(self, key: String) -> Option[Bool]` — Returns the `Bool` value for `key`, if present and of that variant.
+- `pub fun FieldTable.GetI64(self, key: String) -> Option[I64]` — Returns any integer value for `key` widened to `I64`, if present.
+- `pub fun FieldTable.GetTable(self, key: String) -> Option[FieldTable]` — Returns a nested `FieldTable` value for `key`, if present and of that variant.
+- `pub fun FieldTable.Encode(self) -> Result[List[U8],AmqpError]` — Encodes this `FieldTable` into its AMQP 0-9-1 binary wire representation.
+- `pub fun FieldTable.Decode(buf: List[U8], offset: I64) -> Result[AnonPos(FieldTable,I64),AmqpError]` — Decodes a `FieldTable` from `buf` starting at `offset`.
+- `pub fun EncodeFieldTableInto(buf: List[U8], tbl: FieldTable, depth: I64) -> Result[Unit,AmqpError]` — Encodes a `FieldTable` (4-byte byte length followed by entries) into `buf`,
+- `pub fun DecodeFieldTableAt(buf: List[U8], offset: I64, depth: I64) -> Result[AnonPos(FieldTable,I64),AmqpError]` — Decodes a `FieldTable` starting at `offset` in `buf`.
+- `pub struct BasicProperties { pub contentType: Option[String] pub contentEncoding: Option[String] pub headers: Option[FieldTable] pub deliveryMode: Option[U8] pub priority: Option[U8] pub correlationId: Option[String] pub replyTo: Option[String] pub expiration: Option[String] pub messageId: Option[String] pub timestamp: Option[U64] pub msgType: Option[String] pub userId: Option[String] pub appId: Option[String] pub clusterId: Option[String] }` — AMQP 0-9-1 Basic content properties carried inside `FRAME_HEADER`.
+- `pub fun BasicProperties.Empty() -> BasicProperties` — Creates an empty `BasicProperties` with all optional fields unset.
+- `pub fun BasicProperties.Flags(self) -> U16` — Computes the AMQP 0-9-1 16-bit property presence bitmask.
+- `pub fun BasicProperties.WithContentType(self, v: String) -> BasicProperties` — Returns a copy with `contentType` set.
+- `pub fun BasicProperties.WithContentEncoding(self, v: String) -> BasicProperties` — Returns a copy with `contentEncoding` set.
+- `pub fun BasicProperties.WithHeaders(self, v: FieldTable) -> BasicProperties` — Returns a copy with `headers` set.
+- `pub fun BasicProperties.WithDeliveryMode(self, v: U8) -> BasicProperties` — Returns a copy with `deliveryMode` set (`1` = transient, `2` = persistent).
+- `pub fun BasicProperties.WithPriority(self, v: U8) -> BasicProperties` — Returns a copy with `priority` set (`0..9`).
+- `pub fun BasicProperties.WithCorrelationId(self, v: String) -> BasicProperties` — Returns a copy with `correlationId` set.
+- `pub fun BasicProperties.WithReplyTo(self, v: String) -> BasicProperties` — Returns a copy with `replyTo` set.
+- `pub fun BasicProperties.WithExpiration(self, v: String) -> BasicProperties` — Returns a copy with `expiration` set (milliseconds as ASCII string).
+- `pub fun BasicProperties.WithMessageId(self, v: String) -> BasicProperties` — Returns a copy with `messageId` set.
+- `pub fun BasicProperties.WithTimestamp(self, v: U64) -> BasicProperties` — Returns a copy with `timestamp` set (POSIX seconds).
+- `pub fun BasicProperties.WithType(self, v: String) -> BasicProperties` — Returns a copy with AMQP `type` (`msgType`) set.
+- `pub fun BasicProperties.WithUserId(self, v: String) -> BasicProperties` — Returns a copy with `userId` set.
+- `pub fun BasicProperties.WithAppId(self, v: String) -> BasicProperties` — Returns a copy with `appId` set.
+- `pub fun BasicProperties.WithClusterId(self, v: String) -> BasicProperties` — Returns a copy with `clusterId` set.
+- `pub struct ContentHeader { pub classId: U16 pub weight: U16 pub bodySize: U64 pub properties: BasicProperties }` — Decoded payload of an AMQP 0-9-1 Content Header frame (`FRAME_HEADER`).
+- `pub fun EncodeContentHeaderInto(out: List[U8], classId: U16, bodySize: U64, props: BasicProperties) -> Result[Unit,AmqpError]` — Appends a Content Header payload for `classId`, `bodySize`, and `props` directly into `out`.
+- `pub fun EncodeContentHeader(classId: U16, bodySize: U64, props: BasicProperties) -> Result[List[U8],AmqpError]` — Encodes a Content Header payload for `classId` (typically `60` for Basic), `bodySize`, and `props`.
+- `pub fun DecodeContentHeader(payload: List[U8]) -> Result[ContentHeader,AmqpError]` — Decodes an AMQP 0-9-1 Content Header frame payload.
+- `pub const DEFAULT_AMQP_PORT: I64` — Default AMQP 0-9-1 TCP port (`5672`).
+- `pub const DEFAULT_AMQPS_PORT: I64` — Default AMQP-over-TLS (`amqps://`) TCP port (`5671`).
+- `pub const DEFAULT_CHANNEL_MAX: U16` — Default maximum channel count requested by the client.
+- `pub const DEFAULT_HEARTBEAT: U16` — Default heartbeat interval in seconds (`60`).
+- `pub struct AmqpConfig { pub host: String pub port: I64 pub user: String pub password: String pub vhost: String pub channelMax: U16 pub frameMax: U32 pub heartbeat: U16 pub connectTimeoutMs: I64 pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub locale: String pub product: String pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String }` — AMQP 0-9-1 client connection configuration.
+- `pub fun AmqpConfig.Default() -> AmqpConfig` — Creates a default `AmqpConfig` (`127.0.0.1:5672`, `guest:guest`, vhost `"/"`).
+- `pub fun AmqpConfig.New(host: String, port: I64, user: String, password: String, vhost: String) -> AmqpConfig` — Creates an `AmqpConfig` with explicit host, port, credentials, and virtual host.
+- `pub fun AmqpConfig.WithHeartbeat(self, seconds: U16) -> AmqpConfig` — Returns a copy with `heartbeat` (seconds) set.
+- `pub fun AmqpConfig.WithFrameMax(self, frameMax: U32) -> AmqpConfig` — Returns a copy with `frameMax` (bytes) set.
+- `pub fun AmqpConfig.WithChannelMax(self, channelMax: U16) -> AmqpConfig` — Returns a copy with `channelMax` set.
+- `pub fun AmqpConfig.WithTimeouts(self, connectTimeoutMs: I64, readTimeoutMs: I64) -> AmqpConfig` — Returns a copy with `connectTimeoutMs` and `readTimeoutMs` set (and `writeTimeoutMs` matching `readTimeoutMs`).
+- `pub fun AmqpConfig.WithWriteTimeoutMs(self, writeTimeoutMs: I64) -> AmqpConfig` — Returns a copy with an explicit socket `writeTimeoutMs`.
+- `pub fun AmqpConfig.WithTls(self, rootCaPem: String, serverName: String) -> AmqpConfig` — Returns a copy with TLS 1.3 enabled/disabled and optional CA PEM / server name.
+- `pub fun PercentDecode(s: String) -> Result[String,AmqpError]` — Decodes RFC 3986 percent-encoded bytes (e.g. `%2F` -> `/`).
+- `pub fun ParseAmqpUrl(url: String) -> Result[AmqpConfig,AmqpError]` — Parses an AMQP 0-9-1 URI (`amqp://[user[:pass]@]host[:port][/vhost][?params]`)
+- `pub const REPLY_SUCCESS: U16`
+- `pub const REPLY_CONTENT_TOO_LARGE: U16`
+- `pub const REPLY_NO_ROUTE: U16`
+- `pub const REPLY_NO_CONSUMERS: U16`
+- `pub const REPLY_CONNECTION_FORCED: U16`
+- `pub const REPLY_INVALID_PATH: U16`
+- `pub const REPLY_ACCESS_REFUSED: U16`
+- `pub const REPLY_NOT_FOUND: U16`
+- `pub const REPLY_RESOURCE_LOCKED: U16`
+- `pub const REPLY_PRECONDITION_FAILED: U16`
+- `pub const REPLY_FRAME_ERROR: U16`
+- `pub const REPLY_SYNTAX_ERROR: U16`
+- `pub const REPLY_COMMAND_INVALID: U16`
+- `pub const REPLY_CHANNEL_ERROR: U16`
+- `pub const REPLY_UNEXPECTED_FRAME: U16`
+- `pub const REPLY_RESOURCE_ERROR: U16`
+- `pub const REPLY_NOT_ALLOWED: U16`
+- `pub const REPLY_NOT_IMPLEMENTED: U16`
+- `pub const REPLY_INTERNAL_ERROR: U16`
+- `pub enum AmqpErrorKind { Client Protocol ConnectionClosed ChannelClosed AuthFailed PublishNack }` — Classifies the origin of an `AmqpError`.
+- `pub struct AmqpError { pub kind: AmqpErrorKind pub replyCode: U16 pub replyText: String pub classId: U16 pub methodId: U16 }` — Structured error returned by AMQP 0-9-1 codecs and client operations.
+- `pub fun AmqpError.Client(msg: String) -> AmqpError` — Creates a client/transport/configuration error.
+- `pub fun AmqpError.Protocol(msg: String) -> AmqpError` — Creates a wire-protocol framing or codec error.
+- `pub fun AmqpError.Auth(msg: String) -> AmqpError` — Creates an authentication failure error.
+- `pub fun AmqpError.ConnectionClosed(replyCode: U16, replyText: String, classId: U16, methodId: U16) -> AmqpError` — Creates a broker-initiated `Connection.Close` error.
+- `pub fun AmqpError.ChannelClosed(replyCode: U16, replyText: String, classId: U16, methodId: U16) -> AmqpError` — Creates a broker-initiated `Channel.Close` error.
+- `pub fun AmqpError.PublishNack(deliveryTag: U64) -> AmqpError` — Creates a publisher-confirm negative acknowledgement error.
+- `pub fun AmqpError.IsServerException(self) -> Bool` — Returns `true` if this error represents a broker-sent connection or channel exception.
+- `pub fun AmqpError.ToString(self) -> String` — Formats this error into a human-readable diagnostic string.
+- `pub const CLASS_CONNECTION: U16`
+- `pub const CLASS_CHANNEL: U16`
+- `pub const CLASS_EXCHANGE: U16`
+- `pub const CLASS_QUEUE: U16`
+- `pub const CLASS_BASIC: U16`
+- `pub const CLASS_CONFIRM: U16`
+- `pub const METHOD_CONNECTION_START: U16`
+- `pub const METHOD_CONNECTION_START_OK: U16`
+- `pub const METHOD_CONNECTION_TUNE: U16`
+- `pub const METHOD_CONNECTION_TUNE_OK: U16`
+- `pub const METHOD_CONNECTION_OPEN: U16`
+- `pub const METHOD_CONNECTION_OPEN_OK: U16`
+- `pub const METHOD_CONNECTION_CLOSE: U16`
+- `pub const METHOD_CONNECTION_CLOSE_OK: U16`
+- `pub const METHOD_CONNECTION_BLOCKED: U16`
+- `pub const METHOD_CONNECTION_UNBLOCKED: U16`
+- `pub const METHOD_CHANNEL_OPEN: U16`
+- `pub const METHOD_CHANNEL_OPEN_OK: U16`
+- `pub const METHOD_CHANNEL_CLOSE: U16`
+- `pub const METHOD_CHANNEL_CLOSE_OK: U16`
+- `pub const METHOD_EXCHANGE_DECLARE: U16`
+- `pub const METHOD_EXCHANGE_DECLARE_OK: U16`
+- `pub const METHOD_EXCHANGE_DELETE: U16`
+- `pub const METHOD_EXCHANGE_DELETE_OK: U16`
+- `pub const METHOD_QUEUE_DECLARE: U16`
+- `pub const METHOD_QUEUE_DECLARE_OK: U16`
+- `pub const METHOD_QUEUE_BIND: U16`
+- `pub const METHOD_QUEUE_BIND_OK: U16`
+- `pub const METHOD_QUEUE_PURGE: U16`
+- `pub const METHOD_QUEUE_PURGE_OK: U16`
+- `pub const METHOD_QUEUE_DELETE: U16`
+- `pub const METHOD_QUEUE_DELETE_OK: U16`
+- `pub const METHOD_QUEUE_UNBIND: U16`
+- `pub const METHOD_QUEUE_UNBIND_OK: U16`
+- `pub const METHOD_BASIC_QOS: U16`
+- `pub const METHOD_BASIC_QOS_OK: U16`
+- `pub const METHOD_BASIC_CONSUME: U16`
+- `pub const METHOD_BASIC_CONSUME_OK: U16`
+- `pub const METHOD_BASIC_CANCEL: U16`
+- `pub const METHOD_BASIC_CANCEL_OK: U16`
+- `pub const METHOD_BASIC_PUBLISH: U16`
+- `pub const METHOD_BASIC_RETURN: U16`
+- `pub const METHOD_BASIC_DELIVER: U16`
+- `pub const METHOD_BASIC_GET: U16`
+- `pub const METHOD_BASIC_GET_OK: U16`
+- `pub const METHOD_BASIC_GET_EMPTY: U16`
+- `pub const METHOD_BASIC_ACK: U16`
+- `pub const METHOD_BASIC_REJECT: U16`
+- `pub const METHOD_BASIC_NACK: U16`
+- `pub const METHOD_CONFIRM_SELECT: U16`
+- `pub const METHOD_CONFIRM_SELECT_OK: U16`
+- `pub struct ConnectionStartArgs { pub versionMajor: U8 pub versionMinor: U8 pub serverProperties: FieldTable pub mechanisms: String pub locales: String }`
+- `pub struct ConnectionStartOkArgs { pub clientProperties: FieldTable pub mechanism: String pub response: String pub locale: String }`
+- `pub struct ConnectionTuneArgs { pub channelMax: U16 pub frameMax: U32 pub heartbeat: U16 }`
+- `pub struct ConnectionTuneOkArgs { pub channelMax: U16 pub frameMax: U32 pub heartbeat: U16 }`
+- `pub struct ConnectionOpenArgs { pub virtualHost: String }`
+- `pub struct ConnectionOpenOkArgs { pub reserved1: String }`
+- `pub struct ConnectionCloseArgs { pub replyCode: U16 pub replyText: String pub classId: U16 pub methodId: U16 }`
+- `pub struct ConnectionBlockedArgs { pub reason: String }`
+- `pub struct ChannelOpenArgs { pub reserved1: String }`
+- `pub struct ChannelOpenOkArgs { pub reserved1: String }`
+- `pub struct ChannelCloseArgs { pub replyCode: U16 pub replyText: String pub classId: U16 pub methodId: U16 }`
+- `pub struct ExchangeDeclareArgs { pub exchange: String pub kind: String pub passive: Bool pub durable: Bool pub autoDelete: Bool pub isInternal: Bool pub noWait: Bool pub arguments: FieldTable }`
+- `pub struct ExchangeDeleteArgs { pub exchange: String pub ifUnused: Bool pub noWait: Bool }`
+- `pub struct QueueDeclareArgs { pub queue: String pub passive: Bool pub durable: Bool pub exclusive: Bool pub autoDelete: Bool pub noWait: Bool pub arguments: FieldTable }`
+- `pub struct QueueDeclareOkArgs { pub queue: String pub messageCount: U32 pub consumerCount: U32 }`
+- `pub struct QueueBindArgs { pub queue: String pub exchange: String pub routingKey: String pub noWait: Bool pub arguments: FieldTable }`
+- `pub struct QueueUnbindArgs { pub queue: String pub exchange: String pub routingKey: String pub arguments: FieldTable }`
+- `pub struct QueuePurgeArgs { pub queue: String pub noWait: Bool }`
+- `pub struct QueuePurgeOkArgs { pub messageCount: U32 }`
+- `pub struct QueueDeleteArgs { pub queue: String pub ifUnused: Bool pub ifEmpty: Bool pub noWait: Bool }`
+- `pub struct QueueDeleteOkArgs { pub messageCount: U32 }`
+- `pub struct BasicQosArgs { pub prefetchSize: U32 pub prefetchCount: U16 pub global: Bool }`
+- `pub struct BasicConsumeArgs { pub queue: String pub consumerTag: String pub noLocal: Bool pub noAck: Bool pub exclusive: Bool pub noWait: Bool pub arguments: FieldTable }`
+- `pub struct BasicConsumeOkArgs { pub consumerTag: String }`
+- `pub struct BasicCancelArgs { pub consumerTag: String pub noWait: Bool }`
+- `pub struct BasicCancelOkArgs { pub consumerTag: String }`
+- `pub struct BasicPublishArgs { pub exchange: String pub routingKey: String pub mandatory: Bool pub immediate: Bool }`
+- `pub struct BasicReturnArgs { pub replyCode: U16 pub replyText: String pub exchange: String pub routingKey: String }`
+- `pub struct BasicDeliverArgs { pub consumerTag: String pub deliveryTag: U64 pub redelivered: Bool pub exchange: String pub routingKey: String }`
+- `pub struct BasicGetArgs { pub queue: String pub noAck: Bool }`
+- `pub struct BasicGetOkArgs { pub deliveryTag: U64 pub redelivered: Bool pub exchange: String pub routingKey: String pub messageCount: U32 }`
+- `pub struct BasicGetEmptyArgs { pub clusterId: String }`
+- `pub struct BasicAckArgs { pub deliveryTag: U64 pub multiple: Bool }`
+- `pub struct BasicRejectArgs { pub deliveryTag: U64 pub requeue: Bool }`
+- `pub struct BasicNackArgs { pub deliveryTag: U64 pub multiple: Bool pub requeue: Bool }`
+- `pub struct ConfirmSelectArgs { pub noWait: Bool }`
+- `pub enum AmqpMethod { ConnectionStart(ConnectionStartArgs) ConnectionStartOk(ConnectionStartOkArgs) ConnectionTune(ConnectionTuneArgs) ConnectionTuneOk(ConnectionTuneOkArgs) ConnectionOpen(ConnectionOpenArgs) ConnectionOpenOk(ConnectionOpenOkArgs) ConnectionClose(ConnectionCloseArgs) ConnectionCloseOk ConnectionBlocked(ConnectionBlockedArgs) ConnectionUnblocked ChannelOpen(ChannelOpenArgs) ChannelOpenOk(ChannelOpenOkArgs) ChannelClose(ChannelCloseArgs) ChannelCloseOk ExchangeDeclare(ExchangeDeclareArgs) ExchangeDeclareOk ExchangeDelete(ExchangeDeleteArgs) ExchangeDeleteOk QueueDeclare(QueueDeclareArgs) QueueDeclareOk(QueueDeclareOkArgs) QueueBind(QueueBindArgs) QueueBindOk QueueUnbind(QueueUnbindArgs) QueueUnbindOk QueuePurge(QueuePurgeArgs) QueuePurgeOk(QueuePurgeOkArgs) QueueDelete(QueueDeleteArgs) QueueDeleteOk(QueueDeleteOkArgs) BasicQos(BasicQosArgs) BasicQosOk BasicConsume(BasicConsumeArgs) BasicConsumeOk(BasicConsumeOkArgs) BasicCancel(BasicCancelArgs) BasicCancelOk(BasicCancelOkArgs) BasicPublish(BasicPublishArgs) BasicReturn(BasicReturnArgs) BasicDeliver(BasicDeliverArgs) BasicGet(BasicGetArgs) BasicGetOk(BasicGetOkArgs) BasicGetEmpty(BasicGetEmptyArgs) BasicAck(BasicAckArgs) BasicReject(BasicRejectArgs) BasicNack(BasicNackArgs) ConfirmSelect(ConfirmSelectArgs) ConfirmSelectOk }` — Union of all supported AMQP 0-9-1 and RabbitMQ extension methods.
+- `pub fun EncodePlainSaslResponse(user: String, password: String) -> String` — Encodes a SASL `PLAIN` response (`\x00<user>\x00<password>`).
+- `pub fun EncodeMethodInto(out: List[U8], method: AmqpMethod) -> Result[Unit,AmqpError]` — Encodes an `AmqpMethod` into its method frame payload (`class-id`, `method-id`, arguments).
+- `pub fun EncodeMethod(method: AmqpMethod) -> Result[List[U8],AmqpError]` — Encodes an `AmqpMethod` into a new payload byte list.
+- `pub fun EncodeMethodFrameInto(out: List[U8], channel: U16, method: AmqpMethod) -> Result[Unit,AmqpError]` — Appends a complete `FrameType.Method` frame (header + encoded method payload + `0xCE`) into `out`
+- `pub fun EncodeMethodFrame(channel: U16, method: AmqpMethod) -> Result[Frame,AmqpError]` — Encodes an `AmqpMethod` wrapped in a `FrameType.Method` wire frame for `channel`.
+- `pub fun DecodeMethod(payload: List[U8]) -> Result[AmqpMethod,AmqpError]` — Decodes a method frame payload (`class-id`, `method-id`, arguments) into an `AmqpMethod`.
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — Active AMQP wire transport: plaintext TCP or TLS 1.3 over TCP.
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Reads up to `max` bytes, appending them to `buf` (zero-copy direct append on plaintext).
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes of `data`, looping over partial zero-copy writes.
+- `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,io.IoError]` — Sends an owned `List[U8]` wire buffer using zero-copy `io.WriteAll` on plaintext.
+- `pub fun Transport.SetTimeoutMs(var self, readTimeoutMs: I64, writeTimeoutMs: I64)` — Sets socket read/write timeouts in milliseconds on plaintext transports.
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport is encrypted with TLS.
+- `pub fun Transport.Close(var self)` — Closes the underlying stream (idempotent).
+- `pub fun ConnectTransport(config: AmqpConfig) -> Result[Transport,AmqpError]` — Resolves `config.host`, establishes a TCP connection, and performs a verified
+
