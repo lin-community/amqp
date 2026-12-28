@@ -12,8 +12,12 @@ pub fun EncodeProtocolHeader() -> List[U8] {
 
 /// Validates that `data` starts with the exact 8-byte AMQP 0-9-1 protocol header.
 pub fun ValidateProtocolHeader(data: List[U8]) -> Bool {
-	if data.Len() < 8 { return false }
-	data[0] == b'A' && data[1] == b'M' && data[2] == b'Q' && data[3] == b'P' && data[4] == 0 as U8 && data[5] == AMQP_PROTO_MAJOR && data[6] == AMQP_PROTO_MINOR && data[7] == AMQP_PROTO_REVISION
+	if data.Len() < 8 {
+		return false
+	}
+	data[0] == b'A' && data[1] == b'M' && data[2] == b'Q' && data[3] == b'P' &&
+		data[4] == 0 as U8 && data[5] == AMQP_PROTO_MAJOR && data[6] == AMQP_PROTO_MINOR &&
+		data[7] == AMQP_PROTO_REVISION
 }
 
 /// AMQP 0-9-1 wire frame kind.
@@ -38,10 +42,18 @@ def FrameType {
 	/// Parses a wire frame type octet into a `FrameType`.
 
 	pub fun FromU8(raw: U8) -> FrameType ! AmqpError {
-		if raw == FRAME_METHOD { return .Ok(.Method) }
-		if raw == FRAME_HEADER { return .Ok(.Header) }
-		if raw == FRAME_BODY { return .Ok(.Body) }
-		if raw == FRAME_HEARTBEAT { return .Ok(.Heartbeat) }
+		if raw == FRAME_METHOD {
+			return .Ok(.Method)
+		}
+		if raw == FRAME_HEADER {
+			return .Ok(.Header)
+		}
+		if raw == FRAME_BODY {
+			return .Ok(.Body)
+		}
+		if raw == FRAME_HEARTBEAT {
+			return .Ok(.Heartbeat)
+		}
 		.Err(AmqpError.Protocol("amqp: unknown frame type: " + (raw as I64).ToString()))
 	}
 }
@@ -123,7 +135,9 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 		return .Err(AmqpError.Protocol("amqp: invalid frame decode offset"))
 	}
 	let avail = buf.Len() - offset
-	if avail < 7 { return .Ok(.None) }
+	if avail < 7 {
+		return .Ok(.None)
+	}
 	let ftype = try FrameType.FromU8(buf[offset])
 	let chRes = try ReadU16BEAt(buf, offset + 1)
 	let sizeRes = try ReadU32BEAt(buf, offset + 3)
@@ -133,7 +147,9 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 	if totalLen > limit {
 		return .Err(AmqpError.Protocol("amqp: frame size " + totalLen.ToString() + " exceeds frame-max " + limit.ToString()))
 	}
-	if avail < totalLen { return .Ok(.None) }
+	if avail < totalLen {
+		return .Ok(.None)
+	}
 	let endByte = buf[offset + 7 + payloadLen]
 	if endByte != FRAME_END {
 		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + (endByte as I64).ToString()))
@@ -148,14 +164,20 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 /// Appends a `FrameType.Body` frame header for `payloadLen` bytes of `body` directly into `out`,
 /// avoiding intermediate `Frame` payload copies when assembling large multi-frame messages.
 pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameMax: U32) {
-	if body.Len() == 0 { return }
+	if body.Len() == 0 {
+		return
+	}
 	let effectiveMax = EffectiveFrameMax(frameMax)
 	let maxPayload = effectiveMax - FRAME_OVERHEAD
 	let frameCount = (body.Len() + maxPayload - 1) / maxPayload
 	out.Reserve(body.Len() + frameCount * FRAME_OVERHEAD)
 	var off: I64 = 0
 	for off < body.Len() {
-		let end = if off + maxPayload > body.Len() { body.Len() } else { off + maxPayload }
+		let end = if off + maxPayload > body.Len() {
+			body.Len()
+		} else {
+			off + maxPayload
+		}
 		PushFrameHeader(out, .Body, channel, end - off)
 		out.AppendSlice(body[off..end])
 		out.Push(FRAME_END)
@@ -168,7 +190,9 @@ pub fun EncodeBodyFramesInto(out: List[U8], channel: U16, body: List[U8], frameM
 /// Per AMQP 0-9-1, an empty body produces zero Body frames. When `frameMax` is `0`
 /// (unlimited), `DEFAULT_FRAME_MAX` is used as a safe chunk cap.
 pub fun SplitBodyFrames(channel: U16, body: List[U8], frameMax: U32) -> List[Frame] {
-	if body.Len() == 0 { return [] }
+	if body.Len() == 0 {
+		return []
+	}
 	let effectiveMax = EffectiveFrameMax(frameMax)
 	let maxPayload = effectiveMax - FRAME_OVERHEAD
 	let frameCount = (body.Len() + maxPayload - 1) / maxPayload

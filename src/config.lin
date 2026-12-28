@@ -128,9 +128,15 @@ def AmqpConfig {
 }
 
 fun HexDigitValue(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
-	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
 	-1
 }
 
@@ -149,7 +155,7 @@ pub fun PercentDecode(s: String) -> String ! AmqpError {
 			if hi < 0 || lo < 0 {
 				return .Err(AmqpError.Client("amqp: invalid hex escape in URL: " + s))
 			}
-			sb.AppendByte((hi << 4 | lo) as U8)
+			sb.AppendByte(((hi << 4) | lo) as U8)
 			i += 3
 		} else {
 			sb.AppendByte(b)
@@ -160,14 +166,20 @@ pub fun PercentDecode(s: String) -> String ! AmqpError {
 }
 
 fun ParsePositiveInt(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as I64
-		if acc > 922337203685477580 { return .None }
+		if acc > 922337203685477580 {
+			return .None
+		}
 		acc = acc * 10 + d
 		i += 1
 	}
@@ -177,7 +189,9 @@ fun ParsePositiveInt(s: String) -> ?I64 {
 fun FindByte(s: String, target: U8, start: I64) -> I64 {
 	var i = start
 	for i < s.Len() {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -186,7 +200,9 @@ fun FindByte(s: String, target: U8, start: I64) -> I64 {
 fun FindLastByte(s: String, target: U8) -> I64 {
 	var i = s.Len() - 1
 	for i >= 0 {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i -= 1
 	}
 	-1
@@ -212,7 +228,11 @@ pub fun ParseAmqpUrl(url: String) -> AmqpConfig ! AmqpError {
 		cfg.tlsEnabled = true
 		cfg.port = DEFAULT_AMQPS_PORT
 	}
-	var rest = if isTls { url.Slice(8, url.Len()) } else { url.Slice(7, url.Len()) }
+	var rest = if isTls {
+		url.Slice(8, url.Len())
+	} else {
+		url.Slice(7, url.Len())
+	}
 
 	// Split optional query string.
 	var query = ""

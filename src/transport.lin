@@ -6,6 +6,8 @@
 //! `serverName`/`host`; handshake failures are surfaced as errors and never
 //! downgrade to plaintext.
 
+@file:When(BuildTarget.HAS_NET)
+
 import std.io
 import std.net
 import std.time
@@ -23,7 +25,9 @@ def Transport {
 		if max < 0 {
 			return .Err(io.IoError.New(.InvalidInput, "amqp: negative read limit"))
 		}
-		if max == 0 { return .Ok(0) }
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -37,7 +41,9 @@ def Transport {
 				match tlsStream.Read(max) {
 					.Ok(chunk) => {
 						*self = Transport.Tls(tlsStream)
-						if chunk.Len() == 0 { return .Ok(0) }
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
@@ -52,7 +58,9 @@ def Transport {
 
 	/// Writes all bytes of `data`, looping over partial zero-copy writes.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -91,7 +99,9 @@ def Transport {
 
 	/// Sends an owned `List[U8]` wire buffer using zero-copy `io.WriteAll` on plaintext.
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s) => {
 				var tcp = s
@@ -169,9 +179,17 @@ pub fun ConnectTransport(config: AmqpConfig) -> Transport ! AmqpError {
 	if ips.Len() == 0 {
 		return .Err(AmqpError.Client("amqp: failed to resolve host '" + config.host + "'"))
 	}
-	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
-	let connectTimeout = if config.connectTimeoutMs > 0 { config.connectTimeoutMs } else { 10000 }
-	let opts = net.ConnectOptions{
+	let writeTimeout = if config.writeTimeoutMs > 0 {
+		config.writeTimeoutMs
+	} else {
+		config.readTimeoutMs
+	}
+	let connectTimeout = if config.connectTimeoutMs > 0 {
+		config.connectTimeoutMs
+	} else {
+		10000
+	}
+	let opts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(connectTimeout)
 		noDelay: true
 		keepAlive: false
@@ -188,8 +206,14 @@ pub fun ConnectTransport(config: AmqpConfig) -> Transport ! AmqpError {
 				if writeTimeout > 0 {
 					tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
 				}
-				if !config.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
-				let verifyName = if config.serverName.Len() > 0 { config.serverName } else { config.host }
+				if !config.tlsEnabled {
+					return .Ok(Transport.Plain(tcp))
+				}
+				let verifyName = if config.serverName.Len() > 0 {
+					config.serverName
+				} else {
+					config.host
+				}
 				var tlsCfg = tls.TlsClientConfig.Default()
 				tlsCfg.serverName = verifyName
 				if config.readTimeoutMs > 0 {

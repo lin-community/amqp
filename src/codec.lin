@@ -89,10 +89,14 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Returns `true` if two byte lists have identical length and contents.
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -118,14 +122,18 @@ fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
 
 fun PushBytes(dst: List[U8], src: List[U8]) {
 	let n = src.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	dst.Reserve(n)
 	dst.AppendSlice(src[0..n])
 }
 
 fun PushStringBytes(dst: List[U8], s: String) {
 	let n = s.Len()
-	if n == 0 { return }
+	if n == 0 {
+		return
+	}
 	dst.Reserve(n)
 	dst.AppendSlice(s.Bytes())
 }
@@ -136,7 +144,11 @@ fun PushStringBytes(dst: List[U8], s: String) {
 /// `MIN_FRAME_MAX` are raised to the protocol minimum, and values above
 /// `MAX_FRAME_MAX` are clamped to the implementation's hard cap.
 pub fun EffectiveFrameMax(frameMax: U32) -> I64 {
-	var effective = if frameMax == 0 as U32 { DEFAULT_FRAME_MAX as I64 } else { frameMax as I64 }
+	var effective = if frameMax == 0 as U32 {
+		DEFAULT_FRAME_MAX as I64
+	} else {
+		frameMax as I64
+	}
 	if effective < MIN_FRAME_MAX as I64 {
 		effective = MIN_FRAME_MAX as I64
 	}
@@ -182,8 +194,8 @@ pub fun F64FromBits(bits: U64) -> F64 {
 
 fun PushU16BE(buf: List[U8], v: U16) {
 	let u = v as U32
-	buf.Push((u >> 8 as U32 & 0xFF as U32) as U8)
-	buf.Push((u & 0xFF as U32) as U8)
+	buf.Push(((u >> (8 as U32)) & (0xFF as U32)) as U8)
+	buf.Push((u & (0xFF as U32)) as U8)
 }
 
 fun PushI16BE(buf: List[U8], v: I16) {
@@ -191,10 +203,10 @@ fun PushI16BE(buf: List[U8], v: I16) {
 }
 
 fun PushU32BE(buf: List[U8], v: U32) {
-	buf.Push((v >> 24 as U32 & 0xFF as U32) as U8)
-	buf.Push((v >> 16 as U32 & 0xFF as U32) as U8)
-	buf.Push((v >> 8 as U32 & 0xFF as U32) as U8)
-	buf.Push((v & 0xFF as U32) as U8)
+	buf.Push(((v >> (24 as U32)) & (0xFF as U32)) as U8)
+	buf.Push(((v >> (16 as U32)) & (0xFF as U32)) as U8)
+	buf.Push(((v >> (8 as U32)) & (0xFF as U32)) as U8)
+	buf.Push((v & (0xFF as U32)) as U8)
 }
 
 /// Overwrites a big-endian `U32` at byte offset `off` in an existing buffer `buf`.
@@ -202,10 +214,10 @@ pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Unit ! AmqpError {
 	if off < 0 || off + 4 > buf.Len() {
 		return .Err(AmqpError.Protocol("amqp: PutU32BEAt offset out of bounds"))
 	}
-	buf[off] = (v >> 24 as U32 & 0xFF as U32) as U8
-	buf[off + 1] = (v >> 16 as U32 & 0xFF as U32) as U8
-	buf[off + 2] = (v >> 8 as U32 & 0xFF as U32) as U8
-	buf[off + 3] = (v & 0xFF as U32) as U8
+	buf[off] = ((v >> (24 as U32)) & (0xFF as U32)) as U8
+	buf[off + 1] = ((v >> (16 as U32)) & (0xFF as U32)) as U8
+	buf[off + 2] = ((v >> (8 as U32)) & (0xFF as U32)) as U8
+	buf[off + 3] = (v & (0xFF as U32)) as U8
 	.Ok(.())
 }
 
@@ -224,14 +236,14 @@ fun PushI32BE(buf: List[U8], v: I32) {
 }
 
 fun PushU64BE(buf: List[U8], v: U64) {
-	buf.Push((v >> 56 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 48 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 40 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 32 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 24 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 16 as U64 & 0xFF as U64) as U8)
-	buf.Push((v >> 8 as U64 & 0xFF as U64) as U8)
-	buf.Push((v & 0xFF as U64) as U8)
+	buf.Push(((v >> (56 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (48 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (40 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (32 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (24 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (16 as U64)) & (0xFF as U64)) as U8)
+	buf.Push(((v >> (8 as U64)) & (0xFF as U64)) as U8)
+	buf.Push((v & (0xFF as U64)) as U8)
 }
 
 fun PushI64BE(buf: List[U8], v: I64) {
@@ -251,7 +263,7 @@ fun ReadU16BEAt(buf: List[U8], off: I64) -> struct(U16, I64) ! AmqpError {
 	}
 	let b0 = buf[off] as U32
 	let b1 = buf[off + 1] as U32
-	.Ok(.((b0 << 8 as U32 | b1) as U16, off + 2))
+	.Ok(.(((b0 << (8 as U32)) | b1) as U16, off + 2))
 }
 
 fun ReadI16BEAt(buf: List[U8], off: I64) -> struct(I16, I64) ! AmqpError {
@@ -267,7 +279,7 @@ fun ReadU32BEAt(buf: List[U8], off: I64) -> struct(U32, I64) ! AmqpError {
 	let b1 = buf[off + 1] as U32
 	let b2 = buf[off + 2] as U32
 	let b3 = buf[off + 3] as U32
-	.Ok(.(b0 << 24 as U32 | b1 << 16 as U32 | b2 << 8 as U32 | b3, off + 4))
+	.Ok(.((b0 << (24 as U32)) | (b1 << (16 as U32)) | (b2 << (8 as U32)) | b3, off + 4))
 }
 
 fun ReadI32BEAt(buf: List[U8], off: I64) -> struct(I32, I64) ! AmqpError {
@@ -287,7 +299,8 @@ fun ReadU64BEAt(buf: List[U8], off: I64) -> struct(U64, I64) ! AmqpError {
 	let b5 = buf[off + 5] as U64
 	let b6 = buf[off + 6] as U64
 	let b7 = buf[off + 7] as U64
-	let v = b0 << 56 as U64 | b1 << 48 as U64 | b2 << 40 as U64 | b3 << 32 as U64 | b4 << 24 as U64 | b5 << 16 as U64 | b6 << 8 as U64 | b7
+	let v = (b0 << (56 as U64)) | (b1 << (48 as U64)) | (b2 << (40 as U64)) | (b3 << (32 as U64)) |
+		(b4 << (24 as U64)) | (b5 << (16 as U64)) | (b6 << (8 as U64)) | b7
 	.Ok(.(v, off + 8))
 }
 

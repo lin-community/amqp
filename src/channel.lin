@@ -49,7 +49,16 @@ def AmqpChannel {
 
 	/// Declares an exchange (`Exchange.Declare` / `Exchange.DeclareOk`).
 
-	pub fun ExchangeDeclare(self, name: String, kind: String, durable: Bool, autoDelete: Bool, isInternal: Bool, passive: Bool, args: FieldTable) -> Unit ! AmqpError {
+	pub fun ExchangeDeclare(
+		self,
+		name: String,
+		kind: String,
+		durable: Bool,
+		autoDelete: Bool,
+		isInternal: Bool,
+		passive: Bool,
+		args: FieldTable,
+	) -> Unit ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -82,7 +91,11 @@ def AmqpChannel {
 			UnlockConn(conn)
 		}
 		try EnsureChannelOpen(self.conn, self.state)
-		try SendMethodRaw(self.conn, (*self.state).channelId, .ExchangeDelete(ExchangeDeleteArgs{ exchange: name; ifUnused: ifUnused; noWait: false }))
+		try SendMethodRaw(
+			self.conn,
+			(*self.state).channelId,
+			.ExchangeDelete(ExchangeDeleteArgs{ exchange: name; ifUnused: ifUnused; noWait: false }),
+		)
 		let reply = try ReadSyncMethod(self.conn, self.state)
 		match reply {
 			.ExchangeDeleteOk => .Ok(.())
@@ -92,7 +105,15 @@ def AmqpChannel {
 
 	/// Declares a queue (`Queue.Declare` / `Queue.DeclareOk`) and returns its `QueueInfo`.
 
-	pub fun QueueDeclare(self, name: String, durable: Bool, exclusive: Bool, autoDelete: Bool, passive: Bool, args: FieldTable) -> QueueInfo ! AmqpError {
+	pub fun QueueDeclare(
+		self,
+		name: String,
+		durable: Bool,
+		exclusive: Bool,
+		autoDelete: Bool,
+		passive: Bool,
+		args: FieldTable,
+	) -> QueueInfo ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -144,7 +165,13 @@ def AmqpChannel {
 
 	/// Unbinds `queue` from `exchange` with `routingKey` (`Queue.Unbind` / `Queue.UnbindOk`).
 
-	pub fun QueueUnbind(self, queue: String, exchange: String, routingKey: String, args: FieldTable) -> Unit ! AmqpError {
+	pub fun QueueUnbind(
+		self,
+		queue: String,
+		exchange: String,
+		routingKey: String,
+		args: FieldTable,
+	) -> Unit ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -248,7 +275,15 @@ def AmqpChannel {
 	/// without waiting for a broker confirmation. Returns the 1-based publish sequence number when
 	/// publisher confirm mode is active, or `0` otherwise.
 
-	pub fun PublishAsync(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+	pub fun PublishAsync(
+		self,
+		exchange: String,
+		routingKey: String,
+		mandatory: Bool,
+		immediate: Bool,
+		props: BasicProperties,
+		body: List[U8],
+	) -> U64 ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -273,7 +308,15 @@ def AmqpChannel {
 	/// When `ConfirmSelect()` has been enabled on this channel, automatically waits for the
 	/// broker's publisher confirmation and returns `AmqpError.PublishNack` if the broker nacks it.
 
-	pub fun Publish(self, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> Unit ! AmqpError {
+	pub fun Publish(
+		self,
+		exchange: String,
+		routingKey: String,
+		mandatory: Bool,
+		immediate: Bool,
+		props: BasicProperties,
+		body: List[U8],
+	) -> Unit ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -282,7 +325,9 @@ def AmqpChannel {
 		let seqNo = try PublishAsyncLocked(self.conn, self.state, exchange, routingKey, mandatory, immediate, props, body)
 		if (*self.state).confirmMode {
 			let confirm = try WaitForConfirmLocked(self.conn, self.state, seqNo)
-			if !confirm.ack { return .Err(AmqpError.PublishNack(confirm.deliveryTag)) }
+			if !confirm.ack {
+				return .Err(AmqpError.PublishNack(confirm.deliveryTag))
+			}
 		}
 		.Ok(.())
 	}
@@ -321,7 +366,15 @@ def AmqpChannel {
 	/// Registers a consumer on `queue` (`Basic.Consume` / `Basic.ConsumeOk`) and returns
 	/// the broker-assigned (or confirmed) consumer tag.
 
-	pub fun BasicConsume(self, queue: String, consumerTag: String, noLocal: Bool, noAck: Bool, exclusive: Bool, args: FieldTable) -> String ! AmqpError {
+	pub fun BasicConsume(
+		self,
+		queue: String,
+		consumerTag: String,
+		noLocal: Bool,
+		noAck: Bool,
+		exclusive: Bool,
+		args: FieldTable,
+	) -> String ! AmqpError {
 		let conn = self.conn
 		LockConn(conn)
 		defer {
@@ -353,7 +406,11 @@ def AmqpChannel {
 			UnlockConn(conn)
 		}
 		try EnsureChannelOpen(self.conn, self.state)
-		try SendMethodRaw(self.conn, (*self.state).channelId, .BasicCancel(BasicCancelArgs{ consumerTag: consumerTag; noWait: false }))
+		try SendMethodRaw(
+			self.conn,
+			(*self.state).channelId,
+			.BasicCancel(BasicCancelArgs{ consumerTag: consumerTag; noWait: false }),
+		)
 		let reply = try ReadSyncMethod(self.conn, self.state)
 		match reply {
 			.BasicCancelOk(ok) => .Ok(ok.consumerTag)
@@ -396,7 +453,11 @@ def AmqpChannel {
 			UnlockConn(conn)
 		}
 		try EnsureChannelOpen(self.conn, self.state)
-		SendMethodRaw(self.conn, (*self.state).channelId, .BasicAck(BasicAckArgs{ deliveryTag: deliveryTag; multiple: multiple }))
+		SendMethodRaw(
+			self.conn,
+			(*self.state).channelId,
+			.BasicAck(BasicAckArgs{ deliveryTag: deliveryTag; multiple: multiple }),
+		)
 	}
 
 	/// Negatively acknowledges one or multiple delivered messages (`Basic.Nack`, RabbitMQ extension).
@@ -408,7 +469,11 @@ def AmqpChannel {
 			UnlockConn(conn)
 		}
 		try EnsureChannelOpen(self.conn, self.state)
-		SendMethodRaw(self.conn, (*self.state).channelId, .BasicNack(BasicNackArgs{ deliveryTag: deliveryTag; multiple: multiple; requeue: requeue }))
+		SendMethodRaw(
+			self.conn,
+			(*self.state).channelId,
+			.BasicNack(BasicNackArgs{ deliveryTag: deliveryTag; multiple: multiple; requeue: requeue }),
+		)
 	}
 
 	/// Rejects a single delivered message (`Basic.Reject`).
@@ -420,7 +485,11 @@ def AmqpChannel {
 			UnlockConn(conn)
 		}
 		try EnsureChannelOpen(self.conn, self.state)
-		SendMethodRaw(self.conn, (*self.state).channelId, .BasicReject(BasicRejectArgs{ deliveryTag: deliveryTag; requeue: requeue }))
+		SendMethodRaw(
+			self.conn,
+			(*self.state).channelId,
+			.BasicReject(BasicRejectArgs{ deliveryTag: deliveryTag; requeue: requeue }),
+		)
 	}
 
 	/// Drains and returns any asynchronous `Basic.Return` messages received on this channel.

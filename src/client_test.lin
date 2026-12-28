@@ -81,7 +81,9 @@ fun MockReadExact(var stream: Transport, buf: List[U8], need: I64) -> Bool {
 	for buf.Len() < need {
 		match stream.ReadInto(buf, 65536) {
 			.Ok(got) => {
-				if got == 0 { return false }
+				if got == 0 {
+					return false
+				}
 			}
 			.Err(_) => return false
 		}
@@ -105,7 +107,9 @@ fun MockReadFrame(var stream: Transport, buf: List[U8]) -> ?Frame {
 			.Ok(.None) => {
 				match stream.ReadInto(buf, 65536) {
 					.Ok(got) => {
-						if got == 0 { return .None }
+						if got == 0 {
+							return .None
+						}
 					}
 					.Err(_) => return .None
 				}
@@ -139,7 +143,9 @@ fun MockReadContent(var stream: Transport, buf: List[U8]) -> ?struct(BasicProper
 		.Some(f) => f
 		.None => return .None
 	}
-	if hf.frameType != .Header { return .None }
+	if hf.frameType != .Header {
+		return .None
+	}
 	let hdr = match DecodeContentHeader(hf.payload) {
 		.Ok(h) => h
 		.Err(_) => return .None
@@ -151,19 +157,31 @@ fun MockReadContent(var stream: Transport, buf: List[U8]) -> ?struct(BasicProper
 			.Some(f) => f
 			.None => return .None
 		}
-		if bf.frameType != .Body { return .None }
+		if bf.frameType != .Body {
+			return .None
+		}
 		PushBytes(body, bf.payload)
 	}
 	.Some(.(hdr.properties, body))
 }
 
-fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: String, serverFrameMax: U32, nackRoutingKey: String) {
+fun MockServeBroker(
+	var stream: Transport,
+	expectedUser: String,
+	expectedPass: String,
+	serverFrameMax: U32,
+	nackRoutingKey: String,
+) {
 	defer {
 		stream.Close()
 	}
 	let buf: List[U8] = []
-	if !MockReadExact(var stream, buf, 8) { return }
-	if !ValidateProtocolHeader(buf) { return }
+	if !MockReadExact(var stream, buf, 8) {
+		return
+	}
+	if !ValidateProtocolHeader(buf) {
+		return
+	}
 	MockConsume(buf, 8)
 
 	// Send Connection.Start.
@@ -248,8 +266,12 @@ fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: S
 			.Some(f) => f
 			.None => return
 		}
-		if frame.frameType == .Heartbeat { continue }
-		if frame.frameType != .Method { continue }
+		if frame.frameType == .Heartbeat {
+			continue
+		}
+		if frame.frameType != .Method {
+			continue
+		}
 		let method = match DecodeMethod(frame.payload) {
 			.Ok(m) => m
 			.Err(_) => return
@@ -275,11 +297,19 @@ fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: S
 				MockSendMethod(var stream, ch, .ExchangeDeleteOk)
 			}
 			.QueueDeclare(a) => {
-				let qname = if a.queue == "" { "amq.gen-mock-1" } else { a.queue }
+				let qname = if a.queue == "" {
+					"amq.gen-mock-1"
+				} else {
+					a.queue
+				}
 				MockSendMethod(var stream, ch, .QueueDeclareOk(QueueDeclareOkArgs{
 					queue: qname
 					messageCount: queueMsgs.Len() as U32
-					consumerCount: if activeConsumerTag == "" { 0 as U32 } else { 1 as U32 }
+					consumerCount: if activeConsumerTag == "" {
+						0 as U32
+					} else {
+						1 as U32
+					}
 				}))
 			}
 			.QueueBind(_) => {
@@ -313,7 +343,11 @@ fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: S
 				if confirmMode {
 					pubSeq = pubSeq + 1 as U64
 					if nackRoutingKey != "" && a.routingKey == nackRoutingKey {
-						MockSendMethod(var stream, ch, .BasicNack(BasicNackArgs{ deliveryTag: pubSeq; multiple: false; requeue: false }))
+						MockSendMethod(
+							var stream,
+							ch,
+							.BasicNack(BasicNackArgs{ deliveryTag: pubSeq; multiple: false; requeue: false }),
+						)
 						continue
 					}
 					MockSendMethod(var stream, ch, .BasicAck(BasicAckArgs{ deliveryTag: pubSeq; multiple: false }))
@@ -370,7 +404,11 @@ fun MockServeBroker(var stream: Transport, expectedUser: String, expectedPass: S
 				}
 			}
 			.BasicConsume(a) => {
-				activeConsumerTag = if a.consumerTag == "" { "ctag-mock-1" } else { a.consumerTag }
+				activeConsumerTag = if a.consumerTag == "" {
+					"ctag-mock-1"
+				} else {
+					a.consumerTag
+				}
 				consumerCh = ch
 				MockSendMethod(var stream, ch, .BasicConsumeOk(BasicConsumeOkArgs{ consumerTag: activeConsumerTag }))
 				// Immediately deliver any queued messages.
@@ -449,12 +487,12 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	// Accept 2 connections: 1 auth failure, 1 full workflow session.
 	let srvTask = spawn {
 		if let .Ok(s1) = listener.Accept() {
-			var st1 = s1
+			let st1 = s1
 			var tr1 = Transport.Plain(st1)
 			MockServeBroker(var tr1, "guest", "secret", 4096 as U32, "trigger.nack")
 		}
 		if let .Ok(s2) = listener.Accept() {
-			var st2 = s2
+			let st2 = s2
 			var tr2 = Transport.Plain(st2)
 			MockServeBroker(var tr2, "guest", "secret", 4096 as U32, "trigger.nack")
 		}
@@ -537,7 +575,10 @@ fun TestLoopbackMockBrokerFullWorkflow(t: ^testing.Test) {
 	var hdrs = FieldTable.New()
 	hdrs.Set("x-env", .LongString("loopback"))
 	hdrs.Set("x-seq", .I32(101 as I32))
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithMessageId("m-1").WithHeaders(hdrs)
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithMessageId("m-1")
+		.WithHeaders(hdrs)
 
 	if let .Err(e) = ch.Publish("demo.ex", "k1", false, false, props, payload) {
 		t.Fail("Publish failed: " + e.ToString())
@@ -1065,7 +1106,10 @@ fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
 		.Ok(v) => t.Fail("expected exhaustion error, got channel id " + (v as I64).ToString())
 		.Err(e) => {
 			t.Assert(e.kind == .Client, "exhaustion error must be a Client error")
-			t.Assert(e.replyText.Contains("no free channel id"), "exhaustion error must explain missing free channel id")
+			t.Assert(
+				e.replyText.Contains("no free channel id"),
+				"exhaustion error must explain missing free channel id",
+			)
 		}
 	}
 
@@ -1083,7 +1127,10 @@ fun TestChannelIdAllocationWrapSkipsZeroAndOccupied(t: ^testing.Test) {
 		.Ok(v) => t.Fail("expected full-range exhaustion error, got channel id " + (v as I64).ToString())
 		.Err(e) => {
 			t.Assert(e.kind == .Client, "full-range exhaustion error must be a Client error")
-			t.Assert(e.replyText.Contains("no free channel id"), "full-range exhaustion error must explain missing free channel id")
+			t.Assert(
+				e.replyText.Contains("no free channel id"),
+				"full-range exhaustion error must explain missing free channel id",
+			)
 		}
 	}
 	ForceCloseConn(st)
@@ -1163,7 +1210,7 @@ fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
 	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
+			let st = s
 			var tr = Transport.Plain(st)
 			MockServeBroker(var tr, "guest", "secret", 4096 as U32, "")
 		}
@@ -1213,11 +1260,20 @@ fun TestConcurrentMultiChannelOperations(t: ^testing.Test) {
 						break
 					}
 				}
-				if let .Err(_) = ch.PublishAsync("ex.concurrent." + suffix, "rk." + suffix, false, false, BasicProperties.Empty(), StringToBytes("msg-" + suffix)) {
+				if let .Err(_) = ch.PublishAsync(
+					"ex.concurrent." + suffix,
+					"rk." + suffix,
+					false,
+					false,
+					BasicProperties.Empty(),
+					StringToBytes("msg-" + suffix),
+				) {
 					ok = false
 					break
 				}
-				if !ok { break }
+				if !ok {
+					break
+				}
 				oi += 1
 			}
 			if !ok {
@@ -1349,7 +1405,16 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	headers.Set("x-count", .I32(42 as I32))
 	headers.Set("x-meta", .FieldTable(nested))
 
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithContentEncoding("identity").WithHeaders(headers).WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(5 as U8).WithCorrelationId("corr-live-1").WithMessageId("msg-live-200k").WithType("blob.upload").WithAppId("lin-amqp-test")
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithContentEncoding("identity")
+		.WithHeaders(headers)
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+		.WithPriority(5 as U8)
+		.WithCorrelationId("corr-live-1")
+		.WithMessageId("msg-live-200k")
+		.WithType("blob.upload")
+		.WithAppId("lin-amqp-test")
 
 	if let .Err(e) = ch.Publish(directEx, "large.key", true, false, props, largeBody) {
 		t.Fail("Publish large payload failed: " + e.ToString())
@@ -1432,7 +1497,14 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	}
 
 	// 5. BasicConsume + NextDelivery + Nack(requeue=true) + redelivered + Ack + Cancel.
-	if let .Err(e) = ch.Publish(topicEx, "events.order.paid", true, false, BasicProperties.Empty().WithContentType("text/plain"), StringToBytes("order-paid-42")) {
+	if let .Err(e) = ch.Publish(
+		topicEx,
+		"events.order.paid",
+		true,
+		false,
+		BasicProperties.Empty().WithContentType("text/plain"),
+		StringToBytes("order-paid-42"),
+	) {
 		t.Fail("Publish topic message failed: " + e.ToString())
 		return
 	}
@@ -1484,7 +1556,14 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 	}
 
 	// 6. Verify mandatory Basic.Return on unroutable routing key (RabbitMQ sends Return before Confirm Ack).
-	if let .Err(e) = ch.Publish(directEx, "no.such.route", true, false, BasicProperties.Empty().WithMessageId("unroutable-1"), StringToBytes("lost-letter")) {
+	if let .Err(e) = ch.Publish(
+		directEx,
+		"no.such.route",
+		true,
+		false,
+		BasicProperties.Empty().WithMessageId("unroutable-1"),
+		StringToBytes("lost-letter"),
+	) {
 		t.Fail("Publish mandatory unroutable failed: " + e.ToString())
 	}
 	let returned = ch.TakeReturnedMessages()
@@ -1548,7 +1627,12 @@ fun TestLiveRabbitMqIntegration(t: ^testing.Test) {
 
 @Test
 fun TestEncodePublishBytesMatchesFrameByFrame(t: ^testing.Test) {
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(4 as U8).WithCorrelationId("corr-1").WithMessageId("msg-42")
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+		.WithPriority(4 as U8)
+		.WithCorrelationId("corr-1")
+		.WithMessageId("msg-42")
 
 	// Empty body
 	let emptyBody: List[U8] = []
@@ -1695,7 +1779,8 @@ fun TestFieldTableBackfillRoundtripAndQueueCursor(t: ^testing.Test) {
 	}
 	match PopQueuedDelivery(ch) {
 		.None => {}
-		.Some(_) => t.Fail("deliveries should drain in FIFO order (len=" + (*ch).deliveries.Len().ToString() + ", head=" + (*ch).deliveryHead.ToString() + ")")
+		.Some(_) => t.Fail("deliveries should drain in FIFO order (len=" + (*ch).deliveries.Len().ToString() +
+			", head=" + (*ch).deliveryHead.ToString() + ")")
 	}
 	match TakeQueuedConfirm(ch, 101 as U64) {
 		.None => {}
@@ -1715,7 +1800,7 @@ fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
 	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
+			let st = s
 			var tr = Transport.Plain(st)
 			MockServeBroker(var tr, "guest", "secret", 131072 as U32, "")
 		}
@@ -1754,7 +1839,9 @@ fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
 		payload.Push((i * 31 + 17 & 0xFF) as U8)
 		i += 1
 	}
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithMessageId("big-1")
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithMessageId("big-1")
 	if let .Err(e) = ch.Publish("big.ex", "big.key", false, false, props, payload) {
 		t.Fail("Publish >1MB failed: " + e.ToString())
 	}
@@ -1781,7 +1868,9 @@ fun TestLoopbackMockBrokerLargeMessageOver1MB(t: ^testing.Test) {
 
 @Bench
 fun BenchAmqpLargeMessageEncodeDecode1MB(b: ^testing.Bench) {
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
 	let body: List[U8] = []
 	var i: I64 = 0
 	for i < 1048576 {
@@ -1789,10 +1878,10 @@ fun BenchAmqpLargeMessageEncodeDecode1MB(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(body.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodePublishBytes(1 as U16, "exchange", "routing.key", false, false, props, body, 131072 as U32) {
 			.Ok(wire) => {
-				var frames: List[Frame] = []
+				let frames: List[Frame] = []
 				var pos: I64 = 0
 				var decodedOk = true
 				for pos < wire.Len() {
@@ -1822,12 +1911,14 @@ fun BenchAmqpLargeMessageEncodeDecode1MB(b: ^testing.Bench) {
 			}
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchAmqpEncodePublish64KB(b: ^testing.Bench) {
-	let props = BasicProperties.Empty().WithContentType("application/octet-stream").WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
 	let body: List[U8] = []
 	var i: I64 = 0
 	for i < 65536 {
@@ -1835,12 +1926,12 @@ fun BenchAmqpEncodePublish64KB(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(body.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match EncodePublishBytes(1 as U16, "exchange", "routing.key", false, false, props, body, 131072 as U32) {
 			.Ok(wire) => b.Keep(wire.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 @Bench
@@ -1851,7 +1942,7 @@ fun BenchAmqpFieldTableEncodeDecode(b: ^testing.Bench) {
 	tbl.Set("x-flag", .Bool(true))
 	tbl.Set("x-tags", .FieldArray([.LongString("a"), .LongString("b"), .LongString("c")]))
 	b.SetBytes(64)
-	b.Iter(() => {
+	b.Iter { =>
 		let buf: List[U8] = []
 		match EncodeFieldTableInto(buf, tbl, 0) {
 			.Ok(_) => {}
@@ -1861,7 +1952,7 @@ fun BenchAmqpFieldTableEncodeDecode(b: ^testing.Bench) {
 			.Ok(r) => b.Keep(r.0.entries.Len())
 			.Err(_) => {}
 		}
-	})
+	}
 }
 
 // --- RW-3: TLS 1.3 loopback, certificate/hostname rejection, and no plaintext downgrade ---
@@ -2032,7 +2123,7 @@ fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 		.None => return
 	}
 	srvCfg.enablePostQuantum = false
-	var otherCfg = match TlsTestServerConfig(t) {
+	let otherCfg = match TlsTestServerConfig(t) {
 		.Some(c) => c
 		.None => return
 	}

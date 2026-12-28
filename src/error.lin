@@ -132,8 +132,12 @@ def AmqpError {
 			.Protocol => self.replyText
 			.AuthFailed => "amqp auth error (" + (self.replyCode as I64).ToString() + "): " + self.replyText
 			.PublishNack => self.replyText
-			.ConnectionClosed => "amqp connection closed (" + (self.replyCode as I64).ToString() + ", " + (self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " + self.replyText
-			.ChannelClosed => "amqp channel closed (" + (self.replyCode as I64).ToString() + ", " + (self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " + self.replyText
+			.ConnectionClosed => "amqp connection closed (" + (self.replyCode as I64).ToString() + ", " +
+				(self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " +
+				self.replyText
+			.ChannelClosed => "amqp channel closed (" + (self.replyCode as I64).ToString() + ", " +
+				(self.classId as I64).ToString() + "." + (self.methodId as I64).ToString() + "): " +
+				self.replyText
 		}
 	}
 }

@@ -308,7 +308,9 @@ def AmqpConn {
 		defer {
 			UnlockConn(conn)
 		}
-		if (*conn).closed { return .Ok(.()) }
+		if (*conn).closed {
+			return .Ok(.())
+		}
 		let closeReq = AmqpMethod.ConnectionClose(ConnectionCloseArgs{
 			replyCode: replyCode
 			replyText: replyText

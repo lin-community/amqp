@@ -63,7 +63,9 @@ fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! 
 		}
 		let m = try DecodeMethod(f.payload)
 		let handled = try HandleAsyncChannelMethod(conn, ch, m)
-		if handled { continue }
+		if handled {
+			continue
+		}
 		return .Ok(m)
 	}
 	.Err(AmqpError.Client("amqp: channel closed"))
@@ -73,7 +75,9 @@ fun ReadSyncMethod(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> AmqpMethod ! 
 fun CompactDeliveries(ch: ^AmqpChannelState) {
 	let total = (*ch).deliveries.Len()
 	let head = (*ch).deliveryHead
-	if head <= 0 { return }
+	if head <= 0 {
+		return
+	}
 	if head >= total {
 		(*ch).deliveries.Clear()
 		(*ch).deliveryHead = 0
@@ -88,7 +92,9 @@ fun CompactDeliveries(ch: ^AmqpChannelState) {
 fun CompactConfirms(ch: ^AmqpChannelState) {
 	let total = (*ch).confirms.Len()
 	let head = (*ch).confirmHead
-	if head <= 0 { return }
+	if head <= 0 {
+		return
+	}
 	if head >= total {
 		(*ch).confirms.Clear()
 		(*ch).confirmHead = 0
@@ -106,7 +112,11 @@ fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConf
 	var i = head
 	for i < cs.Len() {
 		let c = cs[i]
-		let matched = if c.multiple { c.deliveryTag >= targetSeqNo } else { c.deliveryTag == targetSeqNo }
+		let matched = if c.multiple {
+			c.deliveryTag >= targetSeqNo
+		} else {
+			c.deliveryTag == targetSeqNo
+		}
 		if matched {
 			// Remove single-tag confirms (or multiple-tag confirms whose tag == targetSeqNo).
 			if !c.multiple || c.deliveryTag == targetSeqNo {
@@ -136,7 +146,9 @@ fun TakeQueuedConfirm(ch: ^AmqpChannelState, targetSeqNo: U64) -> ?PublisherConf
 
 fun PopQueuedDelivery(ch: ^AmqpChannelState) -> ?Delivery {
 	let ds = (*ch).deliveries
-	if (*ch).deliveryHead >= ds.Len() { return .None }
+	if (*ch).deliveryHead >= ds.Len() {
+		return .None
+	}
 	let first = ds[(*ch).deliveryHead]
 	(*ch).deliveryHead += 1
 	CompactDeliveries(ch)
@@ -155,7 +167,16 @@ fun EnsureChannelOpen(conn: ^AmqpConnState, ch: ^AmqpChannelState) -> Unit ! Amq
 
 // Internal helpers assume the caller holds the connection lock.
 
-fun PublishAsyncLocked(conn: ^AmqpConnState, ch: ^AmqpChannelState, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8]) -> U64 ! AmqpError {
+fun PublishAsyncLocked(
+	conn: ^AmqpConnState,
+	ch: ^AmqpChannelState,
+	exchange: String,
+	routingKey: String,
+	mandatory: Bool,
+	immediate: Bool,
+	props: BasicProperties,
+	body: List[U8],
+) -> U64 ! AmqpError {
 	try EnsureChannelOpen(conn, ch)
 	let chId = (*ch).channelId
 	let frameMax = (*conn).frameMax
@@ -172,7 +193,11 @@ fun PublishAsyncLocked(conn: ^AmqpConnState, ch: ^AmqpChannelState, exchange: St
 	.Ok(seqNo)
 }
 
-fun WaitForConfirmLocked(conn: ^AmqpConnState, ch: ^AmqpChannelState, targetSeqNo: U64) -> PublisherConfirm ! AmqpError {
+fun WaitForConfirmLocked(
+	conn: ^AmqpConnState,
+	ch: ^AmqpChannelState,
+	targetSeqNo: U64,
+) -> PublisherConfirm ! AmqpError {
 	try EnsureChannelOpen(conn, ch)
 	if !(*ch).confirmMode {
 		return .Err(AmqpError.Client("amqp: channel is not in publisher confirm mode"))

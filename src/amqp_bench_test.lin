@@ -21,25 +21,29 @@ fun BenchPublishEncodeDecode1KB(b: ^testing.Bench) {
 	var headers = FieldTable.New()
 	headers.Set("x-source", .LongString("bench"))
 	headers.Set("x-version", .I32(1 as I32))
-	let props = BasicProperties.Empty().WithContentType("application/json").WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithMessageId("bench-1").WithHeaders(headers)
+	let props = BasicProperties.Empty()
+		.WithContentType("application/json")
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+		.WithMessageId("bench-1")
+		.WithHeaders(headers)
 	let wire: List[U8] = match EncodePublishBytes(1 as U16, "orders.events", "order.created", true, false, props, body, DEFAULT_FRAME_MAX) {
 		.Ok(w) => w
 		.Err(_) => []
 	}
 
-	b.Run("encode_publish_1kb", (sb) => {
+	b.Run("encode_publish_1kb") { sb =>
 		sb.SetBytes(body.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match EncodePublishBytes(1 as U16, "orders.events", "order.created", true, false, props, body, DEFAULT_FRAME_MAX) {
 				.Ok(w) => sb.Keep(w.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 
-	b.Run("decode_publish_1kb", (sb) => {
+	b.Run("decode_publish_1kb") { sb =>
 		sb.SetBytes(wire.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			var pos: I64 = 0
 			var frames: I64 = 0
 			for pos < wire.Len() {
@@ -53,8 +57,8 @@ fun BenchPublishEncodeDecode1KB(b: ^testing.Bench) {
 				}
 			}
 			sb.Keep(frames)
-		})
-	})
+		}
+	}
 }
 
 @Bench
@@ -79,25 +83,25 @@ fun BenchMethodAndFieldTableCodec(b: ^testing.Bench) {
 		.Err(_) => []
 	}
 
-	b.Run("encode_queue_declare", (sb) => {
+	b.Run("encode_queue_declare") { sb =>
 		sb.SetBytes(wire.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match EncodeMethod(method) {
 				.Ok(w) => sb.Keep(w.Len())
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 
-	b.Run("decode_queue_declare", (sb) => {
+	b.Run("decode_queue_declare") { sb =>
 		sb.SetBytes(wire.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			match DecodeMethod(wire) {
 				.Ok(m) => sb.Keep(m)
 				.Err(_) => {}
 			}
-		})
-	})
+		}
+	}
 }
 
 @Bench
@@ -124,8 +128,8 @@ fun BenchTransportPlainLoopback(b: ^testing.Bench) {
 		}
 	}
 	listener.Close()
-	var client = Transport.Plain(clientTcp)
-	var server = Transport.Plain(serverTcp)
+	let client = Transport.Plain(clientTcp)
+	let server = Transport.Plain(serverTcp)
 	defer {
 		client.Close()
 		server.Close()
@@ -133,9 +137,9 @@ fun BenchTransportPlainLoopback(b: ^testing.Bench) {
 	let payload = BenchBody(256)
 	let recvBuf: List[U8] = List[U8].WithCapacity(512)
 
-	b.Run("plain_loopback_roundtrip_256b", (sb) => {
+	b.Run("plain_loopback_roundtrip_256b") { sb =>
 		sb.SetBytes(payload.Len())
-		sb.Iter(() => {
+		sb.Iter { =>
 			let w = match client.WriteAll(payload.AsSlice()) {
 				.Ok(_) => true
 				.Err(_) => false
@@ -147,6 +151,6 @@ fun BenchTransportPlainLoopback(b: ^testing.Bench) {
 					.Err(_) => {}
 				}
 			}
-		})
-	})
+		}
+	}
 }

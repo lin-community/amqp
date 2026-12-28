@@ -77,7 +77,9 @@ def FieldTable {
 	pub fun Get(self, key: String) -> ?FieldValue {
 		var i: I64 = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key == key { return .Some(self.entries[i].value) }
+			if self.entries[i].key == key {
+				return .Some(self.entries[i].value)
+			}
 			i += 1
 		}
 		.None
@@ -369,7 +371,9 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 		let tblRes = try DecodeFieldTableAt(buf, pos, depth + 1)
 		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
 	}
-	if tag == b'V' { return .Ok(.(FieldValue.Void, pos)) }
+	if tag == b'V' {
+		return .Ok(.(FieldValue.Void, pos))
+	}
 	.Err(AmqpError.Protocol("amqp: unsupported FieldValue type tag: " + (tag as I64).ToString()))
 }
 
@@ -385,7 +389,7 @@ pub fun DecodeFieldTableAt(buf: List[U8], offset: I64, depth: I64) -> struct(Fie
 	if tblLen < 0 || end > buf.Len() {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldTable"))
 	}
-	var tbl = FieldTable.New()
+	let tbl = FieldTable.New()
 	var cur = start
 	for cur < end {
 		let keyRes = try DecodeShortString(buf, cur)

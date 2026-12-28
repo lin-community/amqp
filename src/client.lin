@@ -166,8 +166,10 @@ fun SliceList[T](src: List[T], start: I64, end: I64) -> List[T] {
 
 fun SendAllBytes(stream: Transport, bytes: List[U8]) -> Unit ! AmqpError {
 	let total = bytes.Len()
-	if total == 0 { return .Ok(.()) }
-	var s = stream
+	if total == 0 {
+		return .Ok(.())
+	}
+	let s = stream
 	match s.WriteBytes(bytes) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(AmqpError.Client("amqp: tcp send failed: " + e.ToString()))
@@ -190,7 +192,9 @@ fun SendMethodRaw(conn: ^AmqpConnState, channelId: U16, method: AmqpMethod) -> U
 fun CompactReadBuf(conn: ^AmqpConnState) {
 	let pos = (*conn).readPos
 	let total = (*conn).readBuf.Len()
-	if pos <= 0 { return }
+	if pos <= 0 {
+		return
+	}
 	if pos >= total {
 		(*conn).readBuf.Clear()
 		(*conn).readPos = 0
@@ -239,7 +243,9 @@ fun EnqueuePendingFrame(conn: ^AmqpConnState, frame: Frame) {
 
 fun CompactFrameQueueAt(qs: List[ChannelFrameQueue], idx: I64) {
 	let head = qs[idx].head
-	if head <= 0 { return }
+	if head <= 0 {
+		return
+	}
 	let total = qs[idx].frames.Len()
 	if head >= total {
 		qs[idx].frames.Clear()
@@ -297,9 +303,17 @@ fun ReleaseChannelId(conn: ^AmqpConnState, channelId: U16) {
 /// `channelMax == 0`), wrapping past `65535` directly to `1` and skipping both `0`
 /// (reserved for connection control frames) and already-occupied channel ids.
 fun AllocateChannelId(conn: ^AmqpConnState) -> U16 ! AmqpError {
-	let limit: I64 = if (*conn).channelMax == 0 as U16 { MAX_CHANNEL_ID } else { (*conn).channelMax as I64 }
+	let limit: I64 = if (*conn).channelMax == 0 as U16 {
+		MAX_CHANNEL_ID
+	} else {
+		(*conn).channelMax as I64
+	}
 	let rawNext = (*conn).nextChannelId
-	var start: I64 = if rawNext == 0 as U16 { 1 } else { rawNext as I64 }
+	var start: I64 = if rawNext == 0 as U16 {
+		1
+	} else {
+		rawNext as I64
+	}
 	if start > limit {
 		start = 1
 	}
@@ -342,7 +356,9 @@ fun ReadNextFrameForChannel(conn: ^AmqpConnState, targetChannel: U16) -> Frame !
 				}
 				continue
 			}
-			if targetChannel == 0 as U16 { return .Ok(frame) }
+			if targetChannel == 0 as U16 {
+				return .Ok(frame)
+			}
 			if frame.frameType == .Method {
 				let m = try DecodeMethod(frame.payload)
 				match m {
@@ -362,7 +378,9 @@ fun ReadNextFrameForChannel(conn: ^AmqpConnState, targetChannel: U16) -> Frame !
 			}
 			continue
 		}
-		if frame.channel == targetChannel { return .Ok(frame) }
+		if frame.channel == targetChannel {
+			return .Ok(frame)
+		}
 		EnqueuePendingFrame(conn, frame)
 	}
 	.Err(AmqpError.Client("amqp: connection closed"))
@@ -384,29 +402,30 @@ fun ReadContentForChannel(conn: ^AmqpConnState, channelId: U16) -> struct(BasicP
 		PushBytes(body, bf.payload)
 	}
 	if body.Len() != expected {
-		return .Err(AmqpError.Protocol("amqp: received body size (" + body.Len().ToString() + ") exceeds header body-size (" + expected.ToString() + ")"))
+		return .Err(AmqpError.Protocol("amqp: received body size (" + body.Len().ToString() + ") exceeds header body-size (" +
+			expected.ToString() + ")"))
 	}
 	.Ok(.(hdr.properties, body))
 }
 
 fun NegotiateU16(server: U16, client: U16) -> U16 {
-	if server == 0 as U16 { return client }
-	if client == 0 as U16 { return server }
-	if server < client {
-		server
-	} else {
-		client
+	if server == 0 as U16 {
+		return client
 	}
+	if client == 0 as U16 {
+		return server
+	}
+	if server < client { server } else { client }
 }
 
 fun NegotiateU32(server: U32, client: U32) -> U32 {
-	if server == 0 as U32 { return client }
-	if client == 0 as U32 { return server }
-	if server < client {
-		server
-	} else {
-		client
+	if server == 0 as U32 {
+		return client
 	}
+	if client == 0 as U32 {
+		return server
+	}
+	if server < client { server } else { client }
 }
 
 fun BuildClientProperties(config: AmqpConfig) -> FieldTable {
@@ -427,10 +446,23 @@ fun BuildClientProperties(config: AmqpConfig) -> FieldTable {
 
 /// Encodes `Basic.Publish` + Content Header + Body frames into a single wire buffer
 /// (single-pass encoding with in-place frame-length backfilling), enforcing `frameMax`.
-pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String, mandatory: Bool, immediate: Bool, props: BasicProperties, body: List[U8], frameMax: U32) -> List[U8] ! AmqpError {
+pub fun EncodePublishBytes(
+	channelId: U16,
+	exchange: String,
+	routingKey: String,
+	mandatory: Bool,
+	immediate: Bool,
+	props: BasicProperties,
+	body: List[U8],
+	frameMax: U32,
+) -> List[U8] ! AmqpError {
 	let frameLimit = EffectiveFrameMax(frameMax)
 	let maxPayload = frameLimit - FRAME_OVERHEAD
-	let bodyFrames = if body.Len() == 0 { 0 } else { (body.Len() + maxPayload - 1) / maxPayload }
+	let bodyFrames = if body.Len() == 0 {
+		0
+	} else {
+		(body.Len() + maxPayload - 1) / maxPayload
+	}
 	let estimated = FRAME_OVERHEAD * (2 + bodyFrames) + body.Len() + exchange.Len() + routingKey.Len() + 128
 	let wire: List[U8] = List[U8].WithCapacity(estimated)
 
@@ -445,7 +477,9 @@ pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String,
 	}))
 	let methodPayloadLen = wire.Len() - methodStart - 7
 	if FRAME_OVERHEAD + methodPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " + (FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " + frameLimit.ToString()))
+		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " +
+			(FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " +
+			frameLimit.ToString()))
 	}
 	try PutU32BEAt(wire, methodStart + 3, methodPayloadLen as U32)
 	wire.Push(FRAME_END)
@@ -456,7 +490,8 @@ pub fun EncodePublishBytes(channelId: U16, exchange: String, routingKey: String,
 	try EncodeContentHeaderInto(wire, CLASS_BASIC, body.Len() as U64, props)
 	let hdrPayloadLen = wire.Len() - hdrStart - 7
 	if FRAME_OVERHEAD + hdrPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() + " exceeds frame-max " + frameLimit.ToString()))
+		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() +
+			" exceeds frame-max " + frameLimit.ToString()))
 	}
 	try PutU32BEAt(wire, hdrStart + 3, hdrPayloadLen as U32)
 	wire.Push(FRAME_END)

@@ -3,7 +3,7 @@
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
 fun HasBit(bits: U8, mask: U8) -> Bool {
-	bits & mask != 0 as U8
+	(bits & mask) != 0 as U8
 }
 
 /// Decodes a method frame payload (`class-id`, `method-id`, arguments) into an `AmqpMethod`.
@@ -75,12 +75,16 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				methodId: mid.0
 			}))
 		}
-		if methodId == METHOD_CONNECTION_CLOSE_OK { return .Ok(.ConnectionCloseOk) }
+		if methodId == METHOD_CONNECTION_CLOSE_OK {
+			return .Ok(.ConnectionCloseOk)
+		}
 		if methodId == METHOD_CONNECTION_BLOCKED {
 			let reason = try DecodeShortString(payload, pos)
 			return .Ok(.ConnectionBlocked(ConnectionBlockedArgs{ reason: reason.0 }))
 		}
-		if methodId == METHOD_CONNECTION_UNBLOCKED { return .Ok(.ConnectionUnblocked) }
+		if methodId == METHOD_CONNECTION_UNBLOCKED {
+			return .Ok(.ConnectionUnblocked)
+		}
 	}
 
 	if classId == CLASS_CHANNEL {
@@ -104,7 +108,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				methodId: mid.0
 			}))
 		}
-		if methodId == METHOD_CHANNEL_CLOSE_OK { return .Ok(.ChannelCloseOk) }
+		if methodId == METHOD_CHANNEL_CLOSE_OK {
+			return .Ok(.ChannelCloseOk)
+		}
 	}
 
 	if classId == CLASS_EXCHANGE {
@@ -125,7 +131,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				arguments: args.0
 			}))
 		}
-		if methodId == METHOD_EXCHANGE_DECLARE_OK { return .Ok(.ExchangeDeclareOk) }
+		if methodId == METHOD_EXCHANGE_DECLARE_OK {
+			return .Ok(.ExchangeDeclareOk)
+		}
 		if methodId == METHOD_EXCHANGE_DELETE {
 			let r1 = try ReadU16BEAt(payload, pos)
 			let ex = try DecodeShortString(payload, r1.1)
@@ -136,7 +144,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				noWait: HasBit(bits.0, 0x02 as U8)
 			}))
 		}
-		if methodId == METHOD_EXCHANGE_DELETE_OK { return .Ok(.ExchangeDeleteOk) }
+		if methodId == METHOD_EXCHANGE_DELETE_OK {
+			return .Ok(.ExchangeDeleteOk)
+		}
 	}
 
 	if classId == CLASS_QUEUE {
@@ -176,7 +186,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				arguments: args.0
 			}))
 		}
-		if methodId == METHOD_QUEUE_BIND_OK { return .Ok(.QueueBindOk) }
+		if methodId == METHOD_QUEUE_BIND_OK {
+			return .Ok(.QueueBindOk)
+		}
 		if methodId == METHOD_QUEUE_UNBIND {
 			let r1 = try ReadU16BEAt(payload, pos)
 			let q = try DecodeShortString(payload, r1.1)
@@ -190,7 +202,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				arguments: args.0
 			}))
 		}
-		if methodId == METHOD_QUEUE_UNBIND_OK { return .Ok(.QueueUnbindOk) }
+		if methodId == METHOD_QUEUE_UNBIND_OK {
+			return .Ok(.QueueUnbindOk)
+		}
 		if methodId == METHOD_QUEUE_PURGE {
 			let r1 = try ReadU16BEAt(payload, pos)
 			let q = try DecodeShortString(payload, r1.1)
@@ -229,7 +243,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 				global: HasBit(bits.0, 0x01 as U8)
 			}))
 		}
-		if methodId == METHOD_BASIC_QOS_OK { return .Ok(.BasicQosOk) }
+		if methodId == METHOD_BASIC_QOS_OK {
+			return .Ok(.BasicQosOk)
+		}
 		if methodId == METHOD_BASIC_CONSUME {
 			let r1 = try ReadU16BEAt(payload, pos)
 			let q = try DecodeShortString(payload, r1.1)
@@ -347,7 +363,9 @@ pub fun DecodeMethod(payload: List[U8]) -> AmqpMethod ! AmqpError {
 			let bits = try ReadU8At(payload, pos)
 			return .Ok(.ConfirmSelect(ConfirmSelectArgs{ noWait: HasBit(bits.0, 0x01 as U8) }))
 		}
-		if methodId == METHOD_CONFIRM_SELECT_OK { return .Ok(.ConfirmSelectOk) }
+		if methodId == METHOD_CONFIRM_SELECT_OK {
+			return .Ok(.ConfirmSelectOk)
+		}
 	}
 
 	.Err(AmqpError.Protocol("amqp: unsupported method " + (classId as I64).ToString() + "." + (methodId as I64).ToString()))

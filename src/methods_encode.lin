@@ -5,20 +5,16 @@
 // --- Bit-Packing Helpers ---
 
 fun PackBits1(b0: Bool) -> U8 {
-	if b0 {
-		0x01 as U8
-	} else {
-		0 as U8
-	}
+	if b0 { 0x01 as U8 } else { 0 as U8 }
 }
 
 fun PackBits2(b0: Bool, b1: Bool) -> U8 {
 	var v: U8 = 0 as U8
 	if b0 {
-		v = v | 0x01 as U8
+		v = v | (0x01 as U8)
 	}
 	if b1 {
-		v = v | 0x02 as U8
+		v = v | (0x02 as U8)
 	}
 	v
 }
@@ -26,13 +22,13 @@ fun PackBits2(b0: Bool, b1: Bool) -> U8 {
 fun PackBits3(b0: Bool, b1: Bool, b2: Bool) -> U8 {
 	var v: U8 = 0 as U8
 	if b0 {
-		v = v | 0x01 as U8
+		v = v | (0x01 as U8)
 	}
 	if b1 {
-		v = v | 0x02 as U8
+		v = v | (0x02 as U8)
 	}
 	if b2 {
-		v = v | 0x04 as U8
+		v = v | (0x04 as U8)
 	}
 	v
 }
@@ -40,16 +36,16 @@ fun PackBits3(b0: Bool, b1: Bool, b2: Bool) -> U8 {
 fun PackBits4(b0: Bool, b1: Bool, b2: Bool, b3: Bool) -> U8 {
 	var v: U8 = 0 as U8
 	if b0 {
-		v = v | 0x01 as U8
+		v = v | (0x01 as U8)
 	}
 	if b1 {
-		v = v | 0x02 as U8
+		v = v | (0x02 as U8)
 	}
 	if b2 {
-		v = v | 0x04 as U8
+		v = v | (0x04 as U8)
 	}
 	if b3 {
-		v = v | 0x08 as U8
+		v = v | (0x08 as U8)
 	}
 	v
 }
@@ -57,19 +53,19 @@ fun PackBits4(b0: Bool, b1: Bool, b2: Bool, b3: Bool) -> U8 {
 fun PackBits5(b0: Bool, b1: Bool, b2: Bool, b3: Bool, b4: Bool) -> U8 {
 	var v: U8 = 0 as U8
 	if b0 {
-		v = v | 0x01 as U8
+		v = v | (0x01 as U8)
 	}
 	if b1 {
-		v = v | 0x02 as U8
+		v = v | (0x02 as U8)
 	}
 	if b2 {
-		v = v | 0x04 as U8
+		v = v | (0x04 as U8)
 	}
 	if b3 {
-		v = v | 0x08 as U8
+		v = v | (0x08 as U8)
 	}
 	if b4 {
-		v = v | 0x10 as U8
+		v = v | (0x10 as U8)
 	}
 	v
 }

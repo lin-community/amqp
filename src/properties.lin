@@ -234,7 +234,12 @@ pub struct ContentHeader {
 }
 
 /// Appends a Content Header payload for `classId`, `bodySize`, and `props` directly into `out`.
-pub fun EncodeContentHeaderInto(out: List[U8], classId: U16, bodySize: U64, props: BasicProperties) -> Unit ! AmqpError {
+pub fun EncodeContentHeaderInto(
+	out: List[U8],
+	classId: U16,
+	bodySize: U64,
+	props: BasicProperties,
+) -> Unit ! AmqpError {
 	PushU16BE(out, classId)
 	PushU16BE(out, 0 as U16)
 	PushU64BE(out, bodySize)
@@ -303,79 +308,79 @@ pub fun DecodeContentHeader(payload: List[U8]) -> ContentHeader ! AmqpError {
 
 	// Consume any continuation flag words (bit 0 set) per AMQP 0-9-1 section 4.2.6.1.
 	var curFlags = flags
-	for curFlags & 0x0001 as U16 != 0 as U16 {
+	for (curFlags & (0x0001 as U16)) != 0 as U16 {
 		let nextFl = try ReadU16BEAt(payload, pos)
 		curFlags = nextFl.0
 		pos = nextFl.1
 	}
 
 	var props = BasicProperties.Empty()
-	if flags & PROP_CONTENT_TYPE != 0 as U16 {
+	if (flags & PROP_CONTENT_TYPE) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.contentType = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_CONTENT_ENCODING != 0 as U16 {
+	if (flags & PROP_CONTENT_ENCODING) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.contentEncoding = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_HEADERS != 0 as U16 {
+	if (flags & PROP_HEADERS) != 0 as U16 {
 		let r = try DecodeFieldTableAt(payload, pos, 0)
 		props.headers = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_DELIVERY_MODE != 0 as U16 {
+	if (flags & PROP_DELIVERY_MODE) != 0 as U16 {
 		let r = try ReadU8At(payload, pos)
 		props.deliveryMode = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_PRIORITY != 0 as U16 {
+	if (flags & PROP_PRIORITY) != 0 as U16 {
 		let r = try ReadU8At(payload, pos)
 		props.priority = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_CORRELATION_ID != 0 as U16 {
+	if (flags & PROP_CORRELATION_ID) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.correlationId = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_REPLY_TO != 0 as U16 {
+	if (flags & PROP_REPLY_TO) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.replyTo = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_EXPIRATION != 0 as U16 {
+	if (flags & PROP_EXPIRATION) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.expiration = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_MESSAGE_ID != 0 as U16 {
+	if (flags & PROP_MESSAGE_ID) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.messageId = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_TIMESTAMP != 0 as U16 {
+	if (flags & PROP_TIMESTAMP) != 0 as U16 {
 		let r = try ReadU64BEAt(payload, pos)
 		props.timestamp = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_TYPE != 0 as U16 {
+	if (flags & PROP_TYPE) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.msgType = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_USER_ID != 0 as U16 {
+	if (flags & PROP_USER_ID) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.userId = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_APP_ID != 0 as U16 {
+	if (flags & PROP_APP_ID) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.appId = .Some(r.0)
 		pos = r.1
 	}
-	if flags & PROP_CLUSTER_ID != 0 as U16 {
+	if (flags & PROP_CLUSTER_ID) != 0 as U16 {
 		let r = try DecodeShortString(payload, pos)
 		props.clusterId = .Some(r.0)
 		pos = r.1

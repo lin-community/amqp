@@ -10,7 +10,10 @@ fun TestProtocolHeaderAndFrameCodec(t: ^testing.Test) {
 	let hdr = EncodeProtocolHeader()
 	t.Equal(hdr.Len(), 8)
 	t.Assert(ValidateProtocolHeader(hdr), "valid AMQP 0-9-1 header must pass")
-	t.Assert(!ValidateProtocolHeader([b'A', b'M', b'Q', b'P', 0 as U8, 0 as U8, 9 as U8, 0 as U8]), "wrong revision must fail")
+	t.Assert(
+		!ValidateProtocolHeader([b'A', b'M', b'Q', b'P', 0 as U8, 0 as U8, 9 as U8, 0 as U8]),
+		"wrong revision must fail",
+	)
 	t.Assert(!ValidateProtocolHeader([b'A', b'M', b'Q', b'P']), "short header must fail")
 
 	// Method, Header, Body, and Heartbeat frame round-trips.
@@ -75,7 +78,9 @@ fun TestProtocolHeaderAndFrameCodec(t: ^testing.Test) {
 	}
 
 	// Heartbeat on non-zero channel must be rejected.
-	let badHb: List[U8] = [FRAME_HEARTBEAT, 0 as U8, 1 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, FRAME_END]
+	let badHb: List[U8] = [
+		FRAME_HEARTBEAT, 0 as U8, 1 as U8, 0 as U8, 0 as U8, 0 as U8, 0 as U8, FRAME_END,
+	]
 	match DecodeFrame(badHb, 0) {
 		.Err(_) => {}
 		_ => t.Fail("heartbeat on channel != 0 must fail")
@@ -225,7 +230,7 @@ fun TestFrameSizeBoundsAndChunkedDecode(t: ^testing.Test) {
 
 	let encodedChunks: List[U8] = []
 	EncodeBodyFramesInto(encodedChunks, 4 as U16, body, MIN_FRAME_MAX)
-	var decodedFrames: List[Frame] = []
+	let decodedFrames: List[Frame] = []
 	var pos: I64 = 0
 	var decodeFailed = false
 	for pos < encodedChunks.Len() {
@@ -298,7 +303,9 @@ fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
 	inner.Set("flag_false", .Bool(false))
 	inner.Set("nested_str", .LongString("hello-amqp"))
 
-	let arr: List[FieldValue] = [.I32(-42 as I32), .LongString("elem"), .Bool(true), .Void, .FieldTable(inner)]
+	let arr: List[FieldValue] = [
+		.I32(-42 as I32), .LongString("elem"), .Bool(true), .Void, .FieldTable(inner),
+	]
 
 	var tbl = FieldTable.New()
 	tbl.Set("v_bool", .Bool(true))
@@ -390,7 +397,10 @@ fun TestShortStringLongStringAndFieldTableNested(t: ^testing.Test) {
 		.None => t.Fail("v_str mismatch")
 	}
 	match decoded.Get("v_bin") {
-		.Some(.ByteArray(bs)) => t.Assert(BytesEqual(bs, [0x00 as U8, 0xDE as U8, 0xAD as U8, 0xFF as U8]), "v_bin mismatch")
+		.Some(.ByteArray(bs)) => t.Assert(
+			BytesEqual(bs, [0x00 as U8, 0xDE as U8, 0xAD as U8, 0xFF as U8]),
+			"v_bin mismatch",
+		)
 		_ => t.Fail("v_bin variant mismatch")
 	}
 	match decoded.Get("v_dec") {
@@ -461,7 +471,21 @@ fun TestBasicPropertiesFlagsAndRoundTrip(t: ^testing.Test) {
 	hdrs.Set("x-trace-id", .LongString("trace-99"))
 	hdrs.Set("x-retry", .I32(3 as I32))
 
-	let fullProps = BasicProperties.Empty().WithContentType("application/json").WithContentEncoding("utf-8").WithHeaders(hdrs).WithDeliveryMode(DELIVERY_MODE_PERSISTENT).WithPriority(7 as U8).WithCorrelationId("corr-42").WithReplyTo("reply.queue").WithExpiration("60000").WithMessageId("msg-123").WithTimestamp(1712345678 as U64).WithType("order.created").WithUserId("guest").WithAppId("lin-orders").WithClusterId("cluster-1")
+	let fullProps = BasicProperties.Empty()
+		.WithContentType("application/json")
+		.WithContentEncoding("utf-8")
+		.WithHeaders(hdrs)
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+		.WithPriority(7 as U8)
+		.WithCorrelationId("corr-42")
+		.WithReplyTo("reply.queue")
+		.WithExpiration("60000")
+		.WithMessageId("msg-123")
+		.WithTimestamp(1712345678 as U64)
+		.WithType("order.created")
+		.WithUserId("guest")
+		.WithAppId("lin-orders")
+		.WithClusterId("cluster-1")
 
 	let expectedFlags: U16 = 0xFFFC as U16
 	t.Assert(fullProps.Flags() == expectedFlags, "all 14 property flags must equal 0xFFFC")
@@ -706,7 +730,10 @@ fun TestAllMethodCodecsRoundTrip(t: ^testing.Test) {
 		_ => t.Fail("ConnectionTune round-trip failed")
 	}
 
-	match RoundTripMethod(t, .ConnectionTuneOk(ConnectionTuneOkArgs{ channelMax: 100 as U16; frameMax: 65536 as U32; heartbeat: 30 as U16 })) {
+	match RoundTripMethod(
+		t,
+		.ConnectionTuneOk(ConnectionTuneOkArgs{ channelMax: 100 as U16; frameMax: 65536 as U32; heartbeat: 30 as U16 }),
+	) {
 		.Some(.ConnectionTuneOk(a)) => t.Assert(a.frameMax == 65536 as U32, "TuneOk frameMax")
 		_ => t.Fail("ConnectionTuneOk round-trip failed")
 	}
@@ -804,11 +831,20 @@ fun TestAllMethodCodecsRoundTrip(t: ^testing.Test) {
 		noWait: false
 		arguments: FieldTable.New()
 	})) {
-		.Some(.QueueDeclare(a)) => t.Assert(a.queue == "jobs" && a.durable && a.autoDelete && !a.exclusive, "QueueDeclare")
+		.Some(.QueueDeclare(a)) => t.Assert(
+			a.queue == "jobs" && a.durable && a.autoDelete && !a.exclusive,
+			"QueueDeclare",
+		)
 		_ => t.Fail("QueueDeclare")
 	}
-	match RoundTripMethod(t, .QueueDeclareOk(QueueDeclareOkArgs{ queue: "jobs"; messageCount: 7 as U32; consumerCount: 2 as U32 })) {
-		.Some(.QueueDeclareOk(a)) => t.Assert(a.messageCount == 7 as U32 && a.consumerCount == 2 as U32, "QueueDeclareOk")
+	match RoundTripMethod(
+		t,
+		.QueueDeclareOk(QueueDeclareOkArgs{ queue: "jobs"; messageCount: 7 as U32; consumerCount: 2 as U32 }),
+	) {
+		.Some(.QueueDeclareOk(a)) => t.Assert(
+			a.messageCount == 7 as U32 && a.consumerCount == 2 as U32,
+			"QueueDeclareOk",
+		)
 		_ => t.Fail("QueueDeclareOk")
 	}
 	match RoundTripMethod(t, .QueueBind(QueueBindArgs{
@@ -982,7 +1018,10 @@ fun TestAmqpConfigWriteTimeoutDefaultAndUrlSync(t: ^testing.Test) {
 fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 	// IEEE-754 F32 edge bit patterns: +1.5, -2.25, -0.0, +0.0, +/-Inf, quiet NaN payload,
 	// smallest positive subnormal, largest subnormal, and max finite.
-	let f32Cases: List[U32] = [0x3FC00000u32, 0xC0100000u32, 0x80000000u32, 0x00000000u32, 0x7F800000u32, 0xFF800000u32, 0x7FC01234u32, 0x00000001u32, 0x007FFFFFu32, 0x7F7FFFFFu32]
+	let f32Cases: List[U32] = [
+		0x3FC00000u32, 0xC0100000u32, 0x80000000u32, 0x00000000u32, 0x7F800000u32, 0xFF800000u32,
+		0x7FC01234u32, 0x00000001u32, 0x007FFFFFu32, 0x7F7FFFFFu32,
+	]
 	var fi: I64 = 0
 	for fi < f32Cases.Len() {
 		let bits = f32Cases[fi]
@@ -999,7 +1038,19 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 			}
 		}
 		// Table body: key short-string "f" (0x01 'f'), F32 tag 'f', then 4 big-endian payload bytes.
-		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 7 as U8, 1 as U8, b'f', b'f', (bits >> 24u32 & 0xFFu32) as U8, (bits >> 16u32 & 0xFFu32) as U8, (bits >> 8u32 & 0xFFu32) as U8, (bits & 0xFFu32) as U8]
+		let expected: List[U8] = [
+			0 as U8,
+			0 as U8,
+			0 as U8,
+			7 as U8,
+			1 as U8,
+			b'f',
+			b'f',
+			((bits >> 24u32) & 0xFFu32) as U8,
+			((bits >> 16u32) & 0xFFu32) as U8,
+			((bits >> 8u32) & 0xFFu32) as U8,
+			(bits & 0xFFu32) as U8,
+		]
 		t.Assert(BytesEqual(encoded, expected), "F32 AMQP wire encoding mismatch at case " + fi.ToString())
 
 		let decoded = match FieldTable.Decode(encoded, 0) {
@@ -1021,7 +1072,11 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 
 	// IEEE-754 F64 edge bit patterns: +1.5, -4.1, -0.0, +0.0, +/-Inf, quiet NaN payload,
 	// smallest positive subnormal, largest subnormal, and max finite.
-	let f64Cases: List[U64] = [0x3FF8000000000000u64, 0xC010666666666666u64, 0x8000000000000000u64, 0x0000000000000000u64, 0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x7FF8123456789ABCu64, 0x0000000000000001u64, 0x000FFFFFFFFFFFFFu64, 0x7FEFFFFFFFFFFFFFu64]
+	let f64Cases: List[U64] = [
+		0x3FF8000000000000u64, 0xC010666666666666u64, 0x8000000000000000u64, 0x0000000000000000u64,
+		0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x7FF8123456789ABCu64, 0x0000000000000001u64,
+		0x000FFFFFFFFFFFFFu64, 0x7FEFFFFFFFFFFFFFu64,
+	]
 	var di: I64 = 0
 	for di < f64Cases.Len() {
 		let bits = f64Cases[di]
@@ -1038,7 +1093,23 @@ fun TestFloatBitCastIeee754WireRoundTrip(t: ^testing.Test) {
 			}
 		}
 		// Table body: key short-string "f" (0x01 'f'), F64 tag 'd', then 8 big-endian payload bytes.
-		let expected: List[U8] = [0 as U8, 0 as U8, 0 as U8, 11 as U8, 1 as U8, b'f', b'd', (bits >> 56u64 & 0xFFu64) as U8, (bits >> 48u64 & 0xFFu64) as U8, (bits >> 40u64 & 0xFFu64) as U8, (bits >> 32u64 & 0xFFu64) as U8, (bits >> 24u64 & 0xFFu64) as U8, (bits >> 16u64 & 0xFFu64) as U8, (bits >> 8u64 & 0xFFu64) as U8, (bits & 0xFFu64) as U8]
+		let expected: List[U8] = [
+			0 as U8,
+			0 as U8,
+			0 as U8,
+			11 as U8,
+			1 as U8,
+			b'f',
+			b'd',
+			((bits >> 56u64) & 0xFFu64) as U8,
+			((bits >> 48u64) & 0xFFu64) as U8,
+			((bits >> 40u64) & 0xFFu64) as U8,
+			((bits >> 32u64) & 0xFFu64) as U8,
+			((bits >> 24u64) & 0xFFu64) as U8,
+			((bits >> 16u64) & 0xFFu64) as U8,
+			((bits >> 8u64) & 0xFFu64) as U8,
+			(bits & 0xFFu64) as U8,
+		]
 		t.Assert(BytesEqual(encoded, expected), "F64 AMQP wire encoding mismatch at case " + di.ToString())
 
 		let decoded = match FieldTable.Decode(encoded, 0) {
