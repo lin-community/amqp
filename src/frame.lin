@@ -142,11 +142,11 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 	let chRes = try ReadU16BEAt(buf, offset + 1)
 	let sizeRes = try ReadU32BEAt(buf, offset + 3)
 	let payloadLen = sizeRes.0 as I64
-	let totalLen = FRAME_OVERHEAD + payloadLen
 	let limit = EffectiveFrameMax(frameMax)
-	if totalLen > limit {
-		return .Err(AmqpError.Protocol("amqp: frame size " + totalLen.ToString() + " exceeds frame-max " + limit.ToString()))
+	if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
+		return .Err(AmqpError.Protocol("amqp: frame size exceeds frame-max " + limit.ToString()))
 	}
+	let totalLen = FRAME_OVERHEAD + payloadLen
 	if avail < totalLen {
 		return .Ok(.None)
 	}

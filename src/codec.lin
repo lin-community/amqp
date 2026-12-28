@@ -3,6 +3,7 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import core.bits
 import core.mem
 
 // --- Protocol Constants ---
@@ -89,17 +90,19 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Returns `true` if two byte lists have identical length and contents.
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() {
+	let n = a.Len()
+	if n != b.Len() {
 		return false
 	}
-	var i: I64 = 0
-	for i < a.Len() {
-		if a[i] != b[i] {
-			return false
-		}
-		i += 1
+	if n == 0 {
+		return true
 	}
-	true
+	// SAFETY: both lists have length `n > 0` and are pinned for comparison.
+	fixed (a, b) {
+		unsafe {
+			mem.Equal(a.AsPtr() as *U8, b.AsPtr() as *U8, n)
+		}
+	}
 }
 
 fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
@@ -211,7 +214,7 @@ fun PushU32BE(buf: List[U8], v: U32) {
 
 /// Overwrites a big-endian `U32` at byte offset `off` in an existing buffer `buf`.
 pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Unit ! AmqpError {
-	if off < 0 || off + 4 > buf.Len() {
+	if off < 0 || off > buf.Len() || buf.Len() - off < 4 {
 		return .Err(AmqpError.Protocol("amqp: PutU32BEAt offset out of bounds"))
 	}
 	buf[off] = ((v >> (24 as U32)) & (0xFF as U32)) as U8
@@ -251,19 +254,24 @@ fun PushI64BE(buf: List[U8], v: I64) {
 }
 
 fun ReadU8At(buf: List[U8], off: I64) -> struct(U8, I64) ! AmqpError {
-	if off < 0 || off + 1 > buf.Len() {
+	if off < 0 || off >= buf.Len() {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U8"))
 	}
 	.Ok(.(buf[off], off + 1))
 }
 
 fun ReadU16BEAt(buf: List[U8], off: I64) -> struct(U16, I64) ! AmqpError {
-	if off < 0 || off + 2 > buf.Len() {
+	if off < 0 || off > buf.Len() || buf.Len() - off < 2 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U16"))
 	}
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	.Ok(.(((b0 << (8 as U32)) | b1) as U16, off + 2))
+	// SAFETY: subtraction bound guarantees 2 readable bytes at `off`.
+	let raw = fixed (buf) {
+		unsafe {
+			let p = buf.AsPtr() as *U8
+			mem.ReadUnaligned[U16]((p + off) as *U16)
+		}
+	}
+	.Ok(.(bits.SwapBytes16(raw), off + 2))
 }
 
 fun ReadI16BEAt(buf: List[U8], off: I64) -> struct(I16, I64) ! AmqpError {
@@ -272,14 +280,17 @@ fun ReadI16BEAt(buf: List[U8], off: I64) -> struct(I16, I64) ! AmqpError {
 }
 
 fun ReadU32BEAt(buf: List[U8], off: I64) -> struct(U32, I64) ! AmqpError {
-	if off < 0 || off + 4 > buf.Len() {
+	if off < 0 || off > buf.Len() || buf.Len() - off < 4 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U32"))
 	}
-	let b0 = buf[off] as U32
-	let b1 = buf[off + 1] as U32
-	let b2 = buf[off + 2] as U32
-	let b3 = buf[off + 3] as U32
-	.Ok(.((b0 << (24 as U32)) | (b1 << (16 as U32)) | (b2 << (8 as U32)) | b3, off + 4))
+	// SAFETY: subtraction bound guarantees 4 readable bytes at `off`.
+	let raw = fixed (buf) {
+		unsafe {
+			let p = buf.AsPtr() as *U8
+			mem.ReadUnaligned[U32]((p + off) as *U32)
+		}
+	}
+	.Ok(.(bits.SwapBytes32(raw), off + 4))
 }
 
 fun ReadI32BEAt(buf: List[U8], off: I64) -> struct(I32, I64) ! AmqpError {
@@ -288,20 +299,17 @@ fun ReadI32BEAt(buf: List[U8], off: I64) -> struct(I32, I64) ! AmqpError {
 }
 
 fun ReadU64BEAt(buf: List[U8], off: I64) -> struct(U64, I64) ! AmqpError {
-	if off < 0 || off + 8 > buf.Len() {
+	if off < 0 || off > buf.Len() || buf.Len() - off < 8 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U64"))
 	}
-	let b0 = buf[off] as U64
-	let b1 = buf[off + 1] as U64
-	let b2 = buf[off + 2] as U64
-	let b3 = buf[off + 3] as U64
-	let b4 = buf[off + 4] as U64
-	let b5 = buf[off + 5] as U64
-	let b6 = buf[off + 6] as U64
-	let b7 = buf[off + 7] as U64
-	let v = (b0 << (56 as U64)) | (b1 << (48 as U64)) | (b2 << (40 as U64)) | (b3 << (32 as U64)) |
-		(b4 << (24 as U64)) | (b5 << (16 as U64)) | (b6 << (8 as U64)) | b7
-	.Ok(.(v, off + 8))
+	// SAFETY: subtraction bound guarantees 8 readable bytes at `off`.
+	let raw = fixed (buf) {
+		unsafe {
+			let p = buf.AsPtr() as *U8
+			mem.ReadUnaligned[U64]((p + off) as *U64)
+		}
+	}
+	.Ok(.(bits.SwapBytes64(raw), off + 8))
 }
 
 fun ReadI64BEAt(buf: List[U8], off: I64) -> struct(I64, I64) ! AmqpError {
@@ -338,7 +346,7 @@ pub fun DecodeShortString(buf: List[U8], offset: I64) -> struct(String, I64) ! A
 }
 
 fun DecodeStringBody(buf: List[U8], slen: I64, start: I64, label: String) -> struct(String, I64) ! AmqpError {
-	if slen < 0 || start + slen > buf.Len() {
+	if slen < 0 || start < 0 || start > buf.Len() || slen > buf.Len() - start {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading " + label))
 	}
 	.Ok(.(BytesToStringRange(buf, start, start + slen), start + slen))

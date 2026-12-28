@@ -164,7 +164,7 @@ def FieldTable {
 	/// Encodes this `FieldTable` into its AMQP 0-9-1 binary wire representation.
 
 	pub fun Encode(self) -> List[U8] ! AmqpError {
-		let out: List[U8] = []
+		let out = List[U8].WithCapacity(4 + self.entries.Len() * 16)
 		try EncodeFieldTableInto(out, self, 0)
 		.Ok(out)
 	}
@@ -347,10 +347,10 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 		let lenRes = try ReadU32BEAt(buf, pos)
 		let arrLen = lenRes.0 as I64
 		let start = lenRes.1
-		let end = start + arrLen
-		if arrLen < 0 || end > buf.Len() {
+		if arrLen < 0 || start > buf.Len() || arrLen > buf.Len() - start {
 			return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldArray"))
 		}
+		let end = start + arrLen
 		let items: List[FieldValue] = []
 		var cur = start
 		for cur < end {
@@ -385,11 +385,14 @@ pub fun DecodeFieldTableAt(buf: List[U8], offset: I64, depth: I64) -> struct(Fie
 	let lenRes = try ReadU32BEAt(buf, offset)
 	let tblLen = lenRes.0 as I64
 	let start = lenRes.1
-	let end = start + tblLen
-	if tblLen < 0 || end > buf.Len() {
+	if tblLen < 0 || start > buf.Len() || tblLen > buf.Len() - start {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading FieldTable"))
 	}
-	let tbl = FieldTable.New()
+	let end = start + tblLen
+	let estEntries = tblLen / 8
+	let tbl = FieldTable{
+		entries: List[FieldEntry].WithCapacity(if estEntries > 0 { estEntries } else { 0 })
+	}
 	var cur = start
 	for cur < end {
 		let keyRes = try DecodeShortString(buf, cur)
