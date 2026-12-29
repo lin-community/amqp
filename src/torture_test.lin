@@ -1,0 +1,211 @@
+//! Adversarial AMQP 0-9-1 wire-codec torture suite:
+//! - Bad frame-end byte (!= 0xCE) rejection across all frame types
+//! - Channel 0 & invalid frame type rules (Header/Body forbidden on channel 0, Heartbeat only ch 0 & len 0)
+//! - Oversized frame-size bombs (0x40000000, 0xFFFFFFFF, frameMax+1) failing closed BEFORE allocating
+//! - Deeply nested FieldTable / FieldArray DoS guard (> 64 depth)
+//! - Truncated frames, truncated ContentHeader, truncated FieldTable
+//! - Concurrent `--race` stress across frame & FieldTable codecs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestAmqpBadFrameEndChannelZeroAndInvalidTypes(t: ^testing.Test) {
+	// 1. Bad frame-end bytes (!= 0xCE) on Heartbeat, Method, Header, Body frames.
+	let badEnds: List[U8] = [0x00u8, 0x01u8, 0xCDu8, 0xCFu8, 0xFFu8]
+	for endByte in badEnds {
+		let hb: List[U8] = [FRAME_HEARTBEAT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, endByte]
+		t.Assert(DecodeFrame(hb, 0).IsErr(), "bad frame-end byte must fail")
+		let body: List[U8] = [FRAME_BODY, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, b'h', b'i', endByte]
+		t.Assert(DecodeFrame(body, 0).IsErr(), "bad frame-end on Body must fail")
+	}
+
+	// 2. Invalid frame type octets (0, 4, 5, 6, 7, 9, 255).
+	let badTypes: List[U8] = [0u8, 4u8, 5u8, 6u8, 7u8, 9u8, 128u8, 255u8]
+	for ft in badTypes {
+		let raw: List[U8] = [ft, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, FRAME_END]
+		t.Assert(DecodeFrame(raw, 0).IsErr(), "invalid frame type must fail")
+	}
+
+	// 3. Channel 0 rules:
+	//    - Heartbeat on non-zero channel -> fail
+	//    - Heartbeat with non-empty payload -> fail
+	//    - Header frame on channel 0 -> fail
+	//    - Body frame on channel 0 -> fail
+	//    - Valid Heartbeat on channel 0 with len 0 -> ok
+	let hbBadCh: List[U8] = [FRAME_HEARTBEAT, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, FRAME_END]
+	t.Assert(DecodeFrame(hbBadCh, 0).IsErr(), "Heartbeat on channel 1 must fail")
+	let hbBadLen: List[U8] = [FRAME_HEARTBEAT, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, FRAME_END]
+	t.Assert(DecodeFrame(hbBadLen, 0).IsErr(), "Heartbeat with payload must fail")
+	let hdrCh0: List[U8] = [FRAME_HEADER, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, FRAME_END]
+	t.Assert(DecodeFrame(hdrCh0, 0).IsErr(), "Header frame on channel 0 must fail")
+	let bodyCh0: List[U8] = [FRAME_BODY, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, b'o', b'k', FRAME_END]
+	t.Assert(DecodeFrame(bodyCh0, 0).IsErr(), "Body frame on channel 0 must fail")
+	let hbOk = EncodeHeartbeatFrame()
+	match t.AssertOk(DecodeFrame(hbOk, 0)) {
+		.Some(pair) => {
+			t.Assert(pair.0.frameType == .Heartbeat)
+			t.Equal(pair.0.channel as I64, 0)
+			t.Equal(pair.0.payload.Len(), 0)
+			t.Equal(pair.1, 8)
+		}
+		.None => t.Fail("valid heartbeat must decode")
+	}
+}
+
+@Test
+fun TestAmqpOversizedFrameBombAndTruncationBeforeAlloc(t: ^testing.Test) {
+	// 1. 0x40000000 (1 GiB) & 0xFFFFFFFF (4 GiB) frame-size bombs on a 7-byte header -> fail closed BEFORE alloc.
+	let bomb1G: List[U8] = [FRAME_BODY, 0u8, 1u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Assert(DecodeFrame(bomb1G, 0).IsErr(), "1 GiB frame bomb must fail closed before alloc")
+	let bomb4G: List[U8] = [FRAME_BODY, 0u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	t.Assert(DecodeFrame(bomb4G, 0).IsErr(), "4 GiB frame bomb must fail closed before alloc")
+	// Even with MAX_FRAME_MAX (16 MiB), 16 MiB payload (exceeds MAX_FRAME_MAX - 8) fails closed!
+	let bomb16M: List[U8] = [FRAME_BODY, 0u8, 1u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Assert(DecodeFrameWithMax(bomb16M, 0, MAX_FRAME_MAX).IsErr(), "16 MiB payload > MAX_FRAME_MAX-8 must fail")
+
+	// 2. Exact MIN_FRAME_MAX boundary: 4088B payload passes, 4089B payload fails.
+	let exactPayload: List[U8] = [FRAME_BODY, 0u8, 1u8, 0x00u8, 0x00u8, 0x0Fu8, 0xF8u8] // 4088
+	match t.AssertOk(DecodeFrameWithMax(exactPayload, 0, MIN_FRAME_MAX)) {
+		.None => {}
+		.Some(_) => t.Fail("truncated 4088B payload should return None")
+	}
+	let overPayload: List[U8] = [FRAME_BODY, 0u8, 1u8, 0x00u8, 0x00u8, 0x0Fu8, 0xF9u8] // 4089
+	t.Assert(DecodeFrameWithMax(overPayload, 0, MIN_FRAME_MAX).IsErr(), "4089B payload exceeds MIN_FRAME_MAX=4096")
+
+	// 3. Truncated headers (0..6 bytes) and truncated payloads return Ok(None) cleanly.
+	let good = EncodeFrame(Frame{
+		frameType: .Body
+		channel: 3 as U16
+		payload: StringToBytes("hello-world")
+	})
+	var cut: I64 = 0
+	for cut < good.Len() {
+		let partial = SliceBytes(good, 0, cut)
+		match t.AssertOk(DecodeFrame(partial, 0)) {
+			.None => {}
+			.Some(_) => t.Fail("truncated frame len=" + cut.ToString() + " must return None")
+		}
+		cut += 1
+	}
+}
+
+fun BuildNestedFieldTableWire(depth: I64) -> List[U8] {
+	// Innermost empty table: [0, 0, 0, 0]
+	var cur: List[U8] = [0u8, 0u8, 0u8, 0u8]
+	var d: I64 = 0
+	for d < depth {
+		// Entry: short-string "a" (1, 'a') + tag 'F' + nested table `cur`
+		let entryLen = 2 + 1 + cur.Len()
+		let next = List[U8].WithCapacity(4 + entryLen)
+		PushU32BE(next, entryLen as U32)
+		next.Push(1u8)
+		next.Push(b'a')
+		next.Push(b'F')
+		next.AppendSlice(cur.AsSlice())
+		cur = next
+		d += 1
+	}
+	cur
+}
+
+fun BuildNestedFieldArrayWire(depth: I64) -> List[U8] {
+	// Outer FieldTable containing key "a" -> nested FieldArray of depth `depth`.
+	var cur: List[U8] = [0u8, 0u8, 0u8, 0u8] // empty array body
+	var d: I64 = 0
+	for d < depth {
+		let next = List[U8].WithCapacity(4 + 1 + cur.Len())
+		PushU32BE(next, (1 + cur.Len()) as U32)
+		next.Push(b'A')
+		next.AppendSlice(cur.AsSlice())
+		cur = next
+		d += 1
+	}
+	let tbl = List[U8].WithCapacity(4 + 2 + 1 + cur.Len())
+	PushU32BE(tbl, (2 + 1 + cur.Len()) as U32)
+	tbl.Push(1u8)
+	tbl.Push(b'a')
+	tbl.Push(b'A')
+	tbl.AppendSlice(cur.AsSlice())
+	tbl
+}
+
+@Test
+fun TestAmqpDeeplyNestedFieldTableAndArrayDosGuard(t: ^testing.Test) {
+	// Moderate nesting (depth 16) decodes cleanly.
+	let okTblWire = BuildNestedFieldTableWire(16)
+	let decOk = t.AssertOk(FieldTable.Decode(okTblWire, 0))
+	t.Equal(decOk.1, okTblWire.Len())
+	t.Assert(decOk.0.GetTable("a").IsSome())
+
+	// Deeply nested FieldTable (depth 70 > MAX_FIELD_NESTING=64) MUST fail closed without stack overflow!
+	let bombTblWire = BuildNestedFieldTableWire(70)
+	t.Assert(FieldTable.Decode(bombTblWire, 0).IsErr(), "deeply nested FieldTable (70) must fail closed")
+
+	// Deeply nested FieldArray (depth 70 > MAX_FIELD_NESTING=64) MUST fail closed!
+	let bombArrWire = BuildNestedFieldArrayWire(70)
+	t.Assert(FieldTable.Decode(bombArrWire, 0).IsErr(), "deeply nested FieldArray (70) must fail closed")
+
+	// Oversized FieldTable length prefix on 4-byte buffer fails closed BEFORE alloc!
+	let hugeTbl: List[U8] = [0x40u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Assert(FieldTable.Decode(hugeTbl, 0).IsErr(), "1 GiB FieldTable length must fail closed")
+
+	// Truncated ContentHeader fails closed cleanly.
+	let props = BasicProperties.Empty()
+		.WithContentType("application/octet-stream")
+		.WithCorrelationId("corr-1")
+		.WithHeaders(decOk.0)
+	let chWire = t.AssertOk(EncodeContentHeader(60 as U16, 42 as U64, props))
+	t.Assert(DecodeContentHeader(chWire).IsOk())
+	let truncCh = SliceBytes(chWire, 0, chWire.Len() - 5)
+	t.Assert(DecodeContentHeader(truncCh).IsErr(), "truncated ContentHeader must fail")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestAmqpConcurrentTortureRaceStress(t: ^testing.Test) {
+	let nestedOk = BuildNestedFieldTableWire(8)
+	let nestedBomb = BuildNestedFieldTableWire(70)
+	let badEnd: List[U8] = [FRAME_HEARTBEAT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8]
+
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 200 {
+				let f = Frame{
+					frameType: .Body
+					channel: (wid + 1) as U16
+					payload: StringToBytes("amqp-race-" + iter.ToString())
+				}
+				let wire = EncodeFrame(f)
+				if let .Ok(.Some(pair)) = DecodeFrame(wire, 0) {
+					if pair.0.channel == f.channel {
+						ok += 1
+					}
+				}
+				if FieldTable.Decode(nestedOk, 0).IsOk() {
+					ok += 1
+				}
+				if FieldTable.Decode(nestedBomb, 0).IsErr() {
+					ok += 1
+				}
+				if DecodeFrame(badEnd, 0).IsErr() {
+					ok += 1
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 200 * 4)
+}

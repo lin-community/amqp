@@ -124,6 +124,9 @@ pub fun AmqpProtocol(frameMax: U32) -> smart_socket.Protocol[Frame] {
 					"amqp: malformed heartbeat frame (must use channel 0 and empty payload)",
 				))
 			}
+			if (ftype == .Header || ftype == .Body) && channel == 0 as U16 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "amqp: content header/body frames are forbidden on channel 0"))
+			}
 			let payload = List[U8].WithCapacity(payloadLen)
 			if payloadLen > 0 {
 				payload.AppendSlice(buf.PeekSlice(7, 7 + payloadLen))

@@ -376,7 +376,7 @@ pub fun DecodeLongBytes(buf: List[U8], offset: I64) -> struct(List[U8], I64) ! A
 	let lenRes = try ReadU32BEAt(buf, offset)
 	let slen = lenRes.0 as I64
 	let start = lenRes.1
-	if slen < 0 || start + slen > buf.Len() {
+	if slen < 0 || start < 0 || start > buf.Len() || slen > buf.Len() - start {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string bytes"))
 	}
 	.Ok(.(SliceBytes(buf, start, start + slen), start + slen))

@@ -1,0 +1,96 @@
+//! Loopback `>= 64 KiB` `WriteVectoredPair` & `WriteAmqpFrameVectored` torture tests
+//! and `AmqpProtocol` channel-0 / frame-bomb guards for `amqp`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.testing
+
+fun MakeAmqpBigPayload(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 29 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestAmqpVectoredPair64KiBLoopbackAndProtocolGuards(t: ^testing.Test) {
+	// 1. AmqpProtocol rejects channel-0 Body/Header frames, bad frame-end, and 0x40000000 bomb BEFORE alloc.
+	let dec = AmqpProtocol(DEFAULT_FRAME_MAX).decode
+	var rbBomb = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbBomb.Append([FRAME_BODY, 0u8, 1u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8].AsSlice()).IsOk())
+	match dec(var rbBomb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "1 GiB AMQP frame bomb must return LimitExceeded")
+		.Ok(_) => t.Fail("1 GiB AMQP frame bomb must fail closed")
+	}
+
+	var rbCh0 = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbCh0.Append([FRAME_BODY, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, b'o', b'k', FRAME_END].AsSlice()).IsOk())
+	match dec(var rbCh0) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "Body frame on channel 0 must return Protocol")
+		.Ok(_) => t.Fail("Body frame on channel 0 must fail closed")
+	}
+
+	// 2. Live loopback >= 64 KiB (80 KiB) vectored AMQP frame round-trip via BOTH
+	//    SmartAmqpClient.SendFrameVectored AND direct session.WriteVectoredPair.
+	var opts = SmartTransportOptions.Default()
+	opts.frameMax = DEFAULT_FRAME_MAX // 128 KiB
+	opts.maxReadBufferBytes = 2_097_152
+
+	let proc = smart_socket.MessageProcessor[Frame].FromHandler { sess, frame =>
+		var echoPayload = SliceBytes(frame.payload, 0, frame.payload.Len())
+		_ = WriteAmqpFrameVectored(sess, frame.frameType, frame.channel, var echoPayload, opts.frameMax)
+	}
+	var srv = SmartAmqpServer.New(opts, proc)
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = SmartAmqpClient.New(opts, 16)
+	t.Assert(cli.Connect("127.0.0.1:" + (port as I64).ToString()).IsOk())
+	defer {
+		cli.Close()
+	}
+
+	let payloadLen: I64 = 81_920 // 80 KiB (>= 64 KiB, < 128 KiB frameMax)
+	let expected = MakeAmqpBigPayload(payloadLen)
+
+	// 2a. SendFrameVectored (3-segment WriteVectoredSegments).
+	var f1 = Frame{
+		frameType: .Body
+		channel: 7 as U16
+		payload: SliceBytes(expected, 0, expected.Len())
+	}
+	t.Assert(cli.SendFrameVectored(var f1).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	let got1 = t.AssertOk(cli.RecvFrame(5_000))
+	t.Assert(got1.frameType == .Body)
+	t.Equal(got1.channel as I64, 7)
+	t.Equal(got1.payload.Len(), payloadLen)
+	t.Assert(BytesEqual(got1.payload, expected), "80 KiB SendFrameVectored payload mismatch")
+
+	// 2b. Direct session.WriteVectoredPair with [7B AMQP frame header, 80 KiB payload + 0xCE].
+	let sess = match cli.Session() {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing client session")
+			return
+		}
+	}
+	var hdr = List[U8].WithCapacity(7)
+	PushFrameHeader(hdr, .Body, 9 as U16, payloadLen)
+	var bodyAndEnd = List[U8].WithCapacity(payloadLen + 1)
+	bodyAndEnd.AppendSlice(expected.AsSlice())
+	bodyAndEnd.Push(FRAME_END)
+	t.Assert(sess.WriteVectoredPair(var hdr, var bodyAndEnd).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	let got2 = t.AssertOk(cli.RecvFrame(5_000))
+	t.Assert(got2.frameType == .Body)
+	t.Equal(got2.channel as I64, 9)
+	t.Equal(got2.payload.Len(), payloadLen)
+	t.Assert(BytesEqual(got2.payload, expected), "80 KiB WriteVectoredPair AMQP payload mismatch")
+}
