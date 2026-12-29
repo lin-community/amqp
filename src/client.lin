@@ -60,10 +60,10 @@ pub struct PublisherConfirm {
 }
 
 @When(BuildTarget.HAS_THREADS)
-type ConnLock = Channel[Bool]
+alias ConnLock = Channel[Bool]
 
 @When(!BuildTarget.HAS_THREADS)
-type ConnLock = Bool
+alias ConnLock = Bool
 
 struct ChannelFrameQueue {
 	channelId: U16
