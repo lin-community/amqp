@@ -1,0 +1,384 @@
+//! Live loopback E2E, zero-copy ReadBuffer framing, SharedBytes multi-frame publish/fan-out,
+//! idle heartbeat/backpressure, TLS CustomTransport, and benchmark tests for `amqp`'s
+//! `smart-socket` adapter.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.testing
+import tls
+
+fun MustAmqpSocketOk(res: Unit ! smart_socket.SocketError, ctx: String) {
+	match res {
+		.Ok(_) => {}
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+fun MustDecodeAmqp(res: ?Frame ! smart_socket.SocketError, ctx: String) -> ?Frame {
+	match res {
+		.Ok(opt) => opt
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+@Test
+fun TestSmartAmqpProtocolFramingAndLimits() {
+	let proto = AmqpProtocol(MIN_FRAME_MAX)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	let f1 = Frame{
+		frameType: .Body
+		channel: 1 as U16
+		payload: StringToBytes("hello-amqp")
+	}
+	let f2 = Frame{ frameType: .Heartbeat; channel: 0 as U16; payload: [] }
+
+	var wire = List[U8].New()
+	MustAmqpSocketOk(enc(f1, var wire), "encode f1")
+	MustAmqpSocketOk(enc(f2, var wire), "encode f2")
+
+	// Split partial header (5 bytes) -> incomplete without moving cursor.
+	var rb = smart_socket.ReadBuffer.New(128, 8192)
+	MustAmqpSocketOk(rb.Append(wire.AsSlice()[0..5]), "append partial hdr")
+	let p0 = MustDecodeAmqp(dec(var rb), "decode partial hdr")
+	Assert(
+		match p0 {
+			.None => true
+			.Some(_) => false
+		},
+		"expected incomplete frame on 5-byte header",
+	)
+	Assert(rb.ReadPos() == 0, "cursor must stay unchanged on partial frame")
+
+	// Feed rest containing sticky frame 1 + frame 2 (heartbeat).
+	MustAmqpSocketOk(rb.Append(wire.AsSlice()[5..wire.Len()]), "append rest")
+	let d1 = match MustDecodeAmqp(dec(var rb), "decode f1") {
+		.Some(f) => f
+		.None => panic "expected decoded frame 1"
+	}
+	Assert(d1.frameType == .Body && d1.channel == 1 as U16, "frame 1 header mismatch")
+	Assert(BytesToString(d1.payload) == "hello-amqp", "frame 1 payload mismatch")
+
+	let d2 = match MustDecodeAmqp(dec(var rb), "decode f2") {
+		.Some(f) => f
+		.None => panic "expected decoded heartbeat frame"
+	}
+	Assert(d2.frameType == .Heartbeat && d2.channel == 0 as U16, "frame 2 heartbeat mismatch")
+	Assert(rb.ReadableLen() == 0, "buffer should be completely drained")
+
+	// Oversize frame (> MIN_FRAME_MAX) fails fast before payload arrives.
+	var rbBig = smart_socket.ReadBuffer.New(64, 8192)
+	let bigHdr: List[U8] = [FRAME_BODY, 0u8, 1u8, 0u8, 0u8, 0x20u8, 0u8]
+	MustAmqpSocketOk(rbBig.Append(bigHdr.AsSlice()), "append big hdr")
+	let isLimit = match dec(var rbBig) {
+		.Err(e) => e.kind == .LimitExceeded
+		.Ok(_) => false
+	}
+	Assert(isLimit, "expected LimitExceeded for frame > frameMax")
+
+	// Invalid frame-end byte (!= 0xCE) fails with Protocol error.
+	var rbBadEnd = smart_socket.ReadBuffer.New(64, 8192)
+	let badEnd: List[U8] = [FRAME_HEARTBEAT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xAAu8]
+	MustAmqpSocketOk(rbBadEnd.Append(badEnd.AsSlice()), "append bad end")
+	let isBadEnd = match dec(var rbBadEnd) {
+		.Err(e) => e.kind == .Protocol
+		.Ok(_) => false
+	}
+	Assert(isBadEnd, "expected Protocol error for bad frame-end byte")
+}
+
+@Test
+fun TestSmartAmqpLoopbackSharedPublishAndFanout() {
+	let opts = SmartTransportOptions.Default()
+	let sessionsMu = Mutex[List[smart_socket.Session]].New(List[smart_socket.Session].New())
+
+	let proc = smart_socket.MessageProcessor[Frame]{
+		process: (sess, frame) => {
+			match EncodeAmqpFrameShared(frame, opts.frameMax) {
+				.Ok(sh) => {
+					_ = sess.WriteShared(sh)
+				}
+				.Err(_) => {}
+			}
+		}
+		onStateEvent: (sess, ev) => match ev {
+			.NewSession => {
+				sessionsMu.With { list => (*list).Push(sess) }
+			}
+			_ => {}
+		}
+	}
+
+	var server = SmartAmqpServer.New(opts, proc)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("amqp server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	let addr = "127.0.0.1:" + (port as I64).ToString()
+	var c1 = SmartAmqpClient.New(opts, 32)
+	var c2 = SmartAmqpClient.New(opts, 32)
+	match c1.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c1 connect failed: " + e.ToString())
+	}
+	match c2.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 connect failed: " + e.ToString())
+	}
+	defer {
+		c1.Close()
+		c2.Close()
+	}
+
+	// Barrier heartbeat on c2 so server registers both sessions in sessionsMu.
+	match c2.SendFrame(Frame{ frameType: .Heartbeat; channel: 0 as U16; payload: [] }) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 barrier hb failed: " + e.ToString())
+	}
+	let hbAck = match c2.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c2 barrier recv failed: " + e.ToString())
+	}
+	Assert(hbAck.frameType == .Heartbeat, "expected heartbeat barrier echo")
+
+	// Single zero-copy SharedBytes containing Method + Header + Body frames.
+	let props = BasicProperties.Empty().WithContentType("text/plain").WithMessageId("m-1")
+	let pubShared = match EncodeAmqpPublishShared(
+		1 as U16,
+		"events",
+		"orders.new",
+		false,
+		false,
+		props,
+		StringToBytes("order-payload-1"),
+		opts.frameMax,
+	) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("publish shared encode failed: " + e.ToString())
+	}
+	match c1.SendShared(pubShared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("send shared publish failed: " + e.ToString())
+	}
+	match c1.Flush(2_000) {
+		.Ok(_) => {}
+		.Err(e) => panic ("flush failed: " + e.ToString())
+	}
+
+	// Server echoes all 3 frames (Method, Header, Body).
+	let mFrame = match c1.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("recv method frame failed: " + e.ToString())
+	}
+	let hFrame = match c1.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("recv header frame failed: " + e.ToString())
+	}
+	let bFrame = match c1.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("recv body frame failed: " + e.ToString())
+	}
+	Assert(
+		mFrame.frameType == .Method && hFrame.frameType == .Header && bFrame.frameType == .Body,
+		"expected Method+Header+Body sequence",
+	)
+	Assert(BytesToString(bFrame.payload) == "order-payload-1", "echoed body mismatch")
+
+	// Broadcast one SharedBytes frame across both sessions.
+	let notice = Frame{
+		frameType: .Body
+		channel: 2 as U16
+		payload: StringToBytes("fanout-amqp")
+	}
+	let noticeShared = match EncodeAmqpFrameShared(notice, opts.frameMax) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("notice encode failed: " + e.ToString())
+	}
+	let snapshot = sessionsMu.With { list =>
+		let out = List[smart_socket.Session].WithCapacity((*list).Len())
+		var i: I64 = 0
+		for i < (*list).Len() {
+			out.Push((*list)[i])
+			i += 1
+		}
+		out
+	}
+	Assert(BroadcastAmqpShared(snapshot, noticeShared) >= 2, "expected fanout >= 2")
+	let n1 = match c1.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c1 fanout recv failed: " + e.ToString())
+	}
+	let n2 = match c2.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c2 fanout recv failed: " + e.ToString())
+	}
+	Assert(BytesToString(n1.payload) == "fanout-amqp", "c1 fanout payload mismatch")
+	Assert(BytesToString(n2.payload) == "fanout-amqp", "c2 fanout payload mismatch")
+}
+
+@Test
+fun TestSmartAmqpHeartbeatAndBackpressure() {
+	let srvOpts = SmartTransportOptions.Default()
+		.WithIdleTimeouts(40, 0, 15)
+		.WithBackpressure(2, 4096, .DropNewest)
+	let hbPlugin = AmqpHeartbeatPlugin(40, 5_000, true)
+
+	let proc = smart_socket.MessageProcessor[Frame].FromHandler { _s, _f =>
+		{
+		}
+	}
+	var server = SmartAmqpServer.New(srvOpts, proc).AddPlugin(hbPlugin.AsPlugin())
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("amqp hb server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cli = SmartAmqpClient.New(SmartTransportOptions.Default(), 16)
+	match cli.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => panic ("amqp hb client connect failed: " + e.ToString())
+	}
+	defer {
+		cli.Close()
+	}
+
+	let hbFrame = match cli.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("expected AMQP heartbeat frame on ReadIdle: " + e.ToString())
+	}
+	Assert(
+		hbFrame.frameType == .Heartbeat && hbFrame.channel == 0 as U16 && hbFrame.payload.Len() == 0,
+		"expected valid AMQP heartbeat",
+	)
+
+	// Backpressure DropNewest check.
+	let hbShared = EncodeAmqpHeartbeatShared()
+	let bpSess = smart_socket.Session.New(77, "127.0.0.1:0", false, srvOpts.ToServerOptions(), .None, .None)
+	MustAmqpSocketOk(bpSess.WriteShared(hbShared), "bp write 1")
+	MustAmqpSocketOk(bpSess.WriteShared(hbShared), "bp write 2")
+	let dropped = match bpSess.WriteShared(hbShared) {
+		.Err(e) => e.kind == .Backpressure
+		.Ok(_) => false
+	}
+	Assert(dropped, "expected Backpressure error when queueCap=2 is full")
+	Assert(bpSess.DroppedWrites() == 1, "expected DroppedWrites == 1")
+}
+
+@Test
+fun TestSmartAmqpTlsCustomTransportLoopback() {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => panic ("self-signed cert failed: " + e.ToString())
+	}
+	let opts = SmartTransportOptions.Default()
+	let proc = smart_socket.MessageProcessor[Frame].FromHandler { sess, frame =>
+		match EncodeAmqpFrameShared(frame, opts.frameMax) {
+			.Ok(sh) => {
+				_ = sess.WriteShared(sh)
+			}
+			.Err(_) => {}
+		}
+	}
+	var server = SmartAmqpServer.New(opts, proc).WithTls(srvTlsCfg)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("amqp tls server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	cliTlsCfg.insecureSkipVerify = true
+	let tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => panic ("tls tcp connect failed: " + e.ToString())
+	}
+	let tlsStream = match tls.TlsClient.HandshakeTyped(tcp, "localhost", cliTlsCfg) {
+		.Ok(ts) => ts
+		.Err(e) => panic ("tls handshake failed: " + e.ToString())
+	}
+
+	let rxCh = Channel[Frame].New(8)
+	let customTr = WrapTlsCustomTransport(tlsStream)
+	let cliSess = smart_socket.Session.New(1, "127.0.0.1", true, opts.ToServerOptions(), .None, .None)
+	let cliProc = smart_socket.MessageProcessor[Frame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	let runner = spawn {
+		RunAmqpCustomSession(cliSess, customTr, opts, List[smart_socket.Plugin[Frame]].New(), cliProc)
+	}
+
+	let bodyFrame = Frame{
+		frameType: .Body
+		channel: 3 as U16
+		payload: StringToBytes("tls-amqp-ok")
+	}
+	let shared = match EncodeAmqpFrameShared(bodyFrame, opts.frameMax) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("encode failed: " + e.ToString())
+	}
+	match WriteAmqpShared(cliSess, shared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("tls write failed: " + e.ToString())
+	}
+
+	let echoed = match rxCh.RecvTimeoutMs(3_000) {
+		.Ok(f) => f
+		_ => panic "timed out waiting for TLS AMQP echo"
+	}
+	Assert(echoed.frameType == .Body && echoed.channel == 3 as U16, "TLS AMQP frame header mismatch")
+	Assert(BytesToString(echoed.payload) == "tls-amqp-ok", "TLS AMQP payload mismatch")
+	cliSess.Close(true)
+	_ = runner.Join()
+}
+
+@Bench
+fun BenchSmartAmqpReadBufferDecodeAndSharedBytes(b: ^testing.Bench) {
+	let proto = AmqpProtocol(DEFAULT_FRAME_MAX)
+	let dec = proto.decode
+	let frame = Frame{
+		frameType: .Body
+		channel: 1 as U16
+		payload: StringToBytes("benchmark-amqp-body-0123456789abcdef")
+	}
+	let shared = match EncodeAmqpFrameShared(frame, DEFAULT_FRAME_MAX) {
+		.Ok(sh) => sh
+		.Err(_) => panic "bench encode failed"
+	}
+	let wire = shared.AsSlice()
+
+	b.Run("readbuffer_decode") { sb =>
+		sb.SetBytes(wire.Len())
+		let rb = box smart_socket.ReadBuffer.New(256, 4096)
+		sb.Iter { =>
+			(*rb).Clear()
+			_ = (*rb).Append(wire)
+			match dec(var *rb) {
+				.Ok(.Some(f)) => sb.Keep(f.payload.Len())
+				_ => sb.Keep(0)
+			}
+		}
+	}
+
+	b.Run("shared_bytes_encode") { sb =>
+		sb.SetBytes(frame.payload.Len())
+		sb.Iter { =>
+			match EncodeAmqpFrameShared(frame, DEFAULT_FRAME_MAX) {
+				.Ok(sh) => sb.Keep(sh.Len())
+				.Err(_) => sb.Keep(0)
+			}
+		}
+	}
+}

@@ -16,6 +16,10 @@
 - **统一的明文 / TLS 1.3 传输层**（`src/transport.lin`）：
   - `Transport.Plain(net.TcpStream)` / `Transport.Tls(tls.TlsStream)`，基于 `std.net` 零拷贝读写（`ReadInto`、`io.WriteAll`、IPv4/IPv6 解析及读缓冲区头偏移压缩）。
   - 默认使用系统根证书（或自定义 `rootCaPem` 证书包）与配置的 `serverName`/`host` 进行 TLS 校验；拒绝无效证书、主机名不匹配及明文降级尝试。
+- **`smart-socket ^0.2.3` 高性能传输适配器**（`src/smart_transport.lin`，`@file:When(BuildTarget.HAS_NET)`）：
+  - `AmqpProtocol(frameMax)` 实现 `smart_socket.Protocol[Frame]`，基于 `ReadBuffer` 零拷贝探测 AMQP 帧头与 `0xCE` 帧尾并提前校验 `frameMax`。
+  - 提供基于 `SharedBytes` 的零拷贝单帧、合并多帧 `Basic.Publish` 与多会话广播（`EncodeAmqpFrameShared`、`EncodeAmqpPublishShared`、`WriteAmqpShared`、`BroadcastAmqpShared`）。
+  - 内置空闲 AMQP 心跳插件（`AmqpHeartbeatPlugin`）、有界背压配置（`SmartTransportOptions`）、TLS 1.3 `CustomTransport` 钩子（`WrapTlsCustomTransport`、`WithAmqpTlsServer`）及 `SmartAmqpServer` / `SmartAmqpClient`。
 - **高层 `std.net` 客户端（`AmqpConn` 与 `AmqpChannel`，`src/client.lin`）**：
   - `AmqpConn`：`Connect`、`ConnectUrl`、`FromStream`（明文）、`FromTransport`（明文或预协商 TLS）、`OpenChannel`（单连接多信道复用）、`SendHeartbeat`（以及自动心跳回复）、`Close`。
   - `AmqpChannel`：`ExchangeDeclare`、`ExchangeDelete`、`QueueDeclare`、`QueueBind`、`QueueUnbind`、`QueuePurge`、`QueueDelete`、`Qos`、`ConfirmSelect`、`Publish`（启用时自动等待发布确认）、`PublishAsync`、`WaitForConfirm`、`BasicGet`、`BasicConsume`、`BasicCancel`、`NextDelivery`、`Ack`、`Nack`、`Reject`、`TakeReturnedMessages`、`Close`。

@@ -1,0 +1,472 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` high-performance transport & framing
+//! adapter for AMQP 0-9-1 wire frames.
+//!
+//! Provides:
+//! - `AmqpProtocol(frameMax)` implementing `smart_socket.Protocol[Frame]` with direct
+//!   zero-copy `ReadBuffer` header/length/0xCE probing and fail-fast `frameMax` checks.
+//! - Immutable `SharedBytes` zero-copy single-frame, multi-frame `Basic.Publish`, and
+//!   multi-session fan-out broadcast helpers.
+//! - Idle AMQP heartbeat plugin (`AmqpHeartbeatPlugin`) and bounded backpressure options.
+//! - Optional TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithAmqpTlsServer`).
+//! - Loopback-ready `SmartAmqpServer` and `SmartAmqpClient` wrappers on `smart_socket`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.time
+import tls
+
+/// Configuration options for `SmartAmqpServer` and `SmartAmqpClient`.
+pub struct SmartTransportOptions {
+	pub frameMax: U32 = DEFAULT_FRAME_MAX
+	pub readBufferBytes: I64 = 16_384
+	pub maxReadBufferBytes: I64 = 2_097_152
+	pub writeQueueCap: I64 = 256
+	pub writeBatchMaxBytes: I64 = 65_536
+	pub maxSessions: I64 = 10_000
+	pub readIdleMs: I64 = 0
+	pub writeIdleMs: I64 = 0
+	pub idleScanMs: I64 = 0
+	pub backpressure: smart_socket.BackpressurePolicy = .Block
+	pub noDelay: Bool = true
+}
+
+def SmartTransportOptions {
+	/// Returns default AMQP 0-9-1 `smart-socket` transport options.
+	pub fun Default() -> SmartTransportOptions {
+		SmartTransportOptions{}
+	}
+
+	/// Returns a copy configured with bounded outbound write-queue backpressure.
+	pub fun WithBackpressure(
+		self,
+		queueCap: I64,
+		batchMaxBytes: I64,
+		policy: smart_socket.BackpressurePolicy,
+	) -> SmartTransportOptions {
+		var next = self
+		next.writeQueueCap = queueCap
+		next.writeBatchMaxBytes = batchMaxBytes
+		next.backpressure = policy
+		next
+	}
+
+	/// Returns a copy configured with idle scanner thresholds for `AmqpHeartbeatPlugin`.
+	pub fun WithIdleTimeouts(self, readIdleMs: I64, writeIdleMs: I64, idleScanMs: I64) -> SmartTransportOptions {
+		var next = self
+		next.readIdleMs = readIdleMs
+		next.writeIdleMs = writeIdleMs
+		next.idleScanMs = idleScanMs
+		next
+	}
+
+	/// Converts these options into `smart_socket.ServerOptions`.
+	pub fun ToServerOptions(self) -> smart_socket.ServerOptions {
+		smart_socket.ServerOptions{
+			readBufferBytes: self.readBufferBytes
+			maxReadBufferBytes: self.maxReadBufferBytes
+			writeQueueCap: self.writeQueueCap
+			writeBatchMaxBytes: self.writeBatchMaxBytes
+			maxSessions: self.maxSessions
+			readIdleMs: self.readIdleMs
+			writeIdleMs: self.writeIdleMs
+			idleScanMs: self.idleScanMs
+			backpressure: self.backpressure
+			noDelay: self.noDelay
+			tlsServer: .None
+		}
+	}
+}
+
+fun MapSocketErr(e: smart_socket.SocketError) -> AmqpError {
+	match e.kind {
+		.Protocol => AmqpError.Protocol("amqp smart-socket: " + e.ToString())
+		.LimitExceeded => AmqpError.Protocol("amqp smart-socket: " + e.ToString())
+		_ => AmqpError.Client("amqp smart-socket: " + e.ToString())
+	}
+}
+
+/// Returns a `smart_socket.Protocol[Frame]` decoding AMQP 0-9-1 frames directly from
+/// `smart_socket.ReadBuffer` zero-copy slices with fail-fast `frameMax` and `0xCE` validation.
+pub fun AmqpProtocol(frameMax: U32) -> smart_socket.Protocol[Frame] {
+	let limit = EffectiveFrameMax(frameMax)
+	smart_socket.Protocol[Frame]{
+		decode: (var buf) => {
+			let rem = buf.ReadableLen()
+			if rem < 7 {
+				return .Ok(.None)
+			}
+			let slice = buf.ReadableSlice()
+			let ftype = match FrameType.FromU8(slice[0]) {
+				.Ok(t) => t
+				.Err(e) => return .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
+			}
+			let channel = (((slice[1] as I64) << 8) | (slice[2] as I64)) as U16
+			let payloadLen = ((slice[3] as I64) << 24) | ((slice[4] as I64) << 16) | ((slice[5] as I64) << 8) |
+				(slice[6] as I64)
+			if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "amqp: frame size exceeds frame-max " + limit.ToString()))
+			}
+			let totalLen = FRAME_OVERHEAD + payloadLen
+			if rem < totalLen {
+				return .Ok(.None)
+			}
+			let endByte = slice[7 + payloadLen]
+			if endByte != FRAME_END {
+				return .Err(smart_socket.SocketError.New(
+					.Protocol,
+					"amqp: invalid frame-end marker: expected 0xCE, got " + (endByte as I64).ToString(),
+				))
+			}
+			if ftype == .Heartbeat && (channel != 0 as U16 || payloadLen != 0) {
+				return .Err(smart_socket.SocketError.New(
+					.Protocol,
+					"amqp: malformed heartbeat frame (must use channel 0 and empty payload)",
+				))
+			}
+			let payload = List[U8].WithCapacity(payloadLen)
+			if payloadLen > 0 {
+				payload.AppendSlice(buf.PeekSlice(7, 7 + payloadLen))
+			}
+			buf.Consume(totalLen)
+			.Ok(.Some(Frame{ frameType: ftype; channel: channel; payload: payload }))
+		}
+		encode: (frame, var out) => {
+			let totalLen = FRAME_OVERHEAD + frame.payload.Len()
+			if totalLen > limit {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"amqp: frame size " + totalLen.ToString() + " exceeds frame-max " + limit.ToString(),
+				))
+			}
+			EncodeFrameInto(out, frame)
+			.Ok(.())
+		}
+	}
+}
+
+/// Encodes a single AMQP `Frame` once into an immutable `smart_socket.SharedBytes` payload.
+pub fun EncodeAmqpFrameShared(frame: Frame, frameMax: U32) -> smart_socket.SharedBytes ! AmqpError {
+	var wire = try EncodeFrameWithMax(frame, frameMax)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Encodes an entire AMQP 0-9-1 `Basic.Publish` sequence (`Method` + `Header` + split `Body` frames)
+/// into one coalesced immutable `smart_socket.SharedBytes` buffer for zero-copy write/fan-out.
+pub fun EncodeAmqpPublishShared(
+	channel: U16,
+	exchange: String,
+	routingKey: String,
+	mandatory: Bool,
+	immediate: Bool,
+	properties: BasicProperties,
+	body: List[U8],
+	frameMax: U32,
+) -> smart_socket.SharedBytes ! AmqpError {
+	var wire = try EncodePublishBytes(channel, exchange, routingKey, mandatory, immediate, properties, body, frameMax)
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Returns an immutable 8-byte AMQP 0-9-1 Heartbeat frame wrapped as `smart_socket.SharedBytes`.
+pub fun EncodeAmqpHeartbeatShared() -> smart_socket.SharedBytes {
+	var hb = EncodeHeartbeatFrame()
+	smart_socket.SharedBytes.FromOwned(var hb)
+}
+
+/// Enqueues a pre-encoded `SharedBytes` AMQP frame or publish batch onto `session` with zero copies.
+pub fun WriteAmqpShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! AmqpError {
+	match session.WriteShared(shared) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketErr(e))
+	}
+}
+
+/// Broadcasts an immutable `SharedBytes` AMQP frame/publish batch to all `sessions` with zero copies.
+/// Returns the number of sessions that successfully enqueued the payload.
+pub fun BroadcastAmqpShared(sessions: List[smart_socket.Session], shared: smart_socket.SharedBytes) -> I64 {
+	var delivered: I64 = 0
+	var i: I64 = 0
+	for i < sessions.Len() {
+		match sessions[i].WriteShared(shared) {
+			.Ok(_) => {
+				delivered += 1
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	delivered
+}
+
+/// Creates a `smart_socket.HeartPlugin[Frame]` that transmits the 8-byte AMQP 0-9-1 Heartbeat
+/// frame (`SharedBytes`) on `ReadIdle` and closes dead peers after `timeoutMs`.
+///
+/// When `filterHeartbeatFrames` is `true`, incoming `.Heartbeat` frames refresh liveness without
+/// reaching the business `MessageProcessor.process` callback.
+pub fun AmqpHeartbeatPlugin(
+	intervalMs: I64,
+	timeoutMs: I64,
+	filterHeartbeatFrames: Bool,
+) -> smart_socket.HeartPlugin[Frame] {
+	let hb = EncodeAmqpHeartbeatShared()
+	let base = smart_socket.HeartPlugin[Frame].New(intervalMs, timeoutMs) { sess =>
+		_ = sess.WriteShared(hb)
+	}
+	if filterHeartbeatFrames {
+		base.WithResponseFilter(frame => frame.frameType == .Heartbeat)
+	} else {
+		base
+	}
+}
+
+/// Wraps an established pure-Lin TLS 1.3 `tls.TlsStream` as a `smart_socket.CustomTransport`.
+pub fun WrapTlsCustomTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let boxStream = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*boxStream).ReadTyped(maxBytes) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						dst.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(err) => match err.kind {
+					.Timeout => .Err(smart_socket.SocketError.New(.Timeout, err.ToString()))
+					.Closed => .Ok(0)
+					_ => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+				}
+			}
+		}
+		writeAll: (data) => {
+			let copy = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				copy.AppendSlice(data)
+			}
+			match (*boxStream).WriteAllTyped(copy) {
+				.Ok(_) => .Ok(.())
+				.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*boxStream).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*boxStream).Close() }
+	}
+}
+
+/// Wraps an existing AMQP `Transport` (`.Plain` or `.Tls`) as a `smart_socket.CustomTransport`.
+pub fun WrapAmqpTransportCustom(transport: Transport) -> smart_socket.CustomTransport {
+	let trBox = box transport
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*trBox).ReadInto(dst, maxBytes) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Io, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*trBox).WriteAll(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*trBox).SetTimeoutMs(ms, 0) }
+		close: () => { (*trBox).Close() }
+	}
+}
+
+/// Installs a pure-Lin TLS 1.3 handshake adapter onto a `smart_socket.QuickServer[Frame]`.
+pub fun WithAmqpTlsServer(
+	server: smart_socket.QuickServer[Frame],
+	cfg: tls.TlsServerConfig,
+) -> smart_socket.QuickServer[Frame] {
+	server.WithTransportAdapter { tcp =>
+		match tls.TlsServer.AcceptTyped(tcp, cfg) {
+			.Ok(ts) => .Ok(WrapTlsCustomTransport(ts))
+			.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+		}
+	}
+}
+
+/// High-level AMQP 0-9-1 frame server backed by `smart_socket.QuickServer[Frame]`.
+pub struct SmartAmqpServer {
+	inner: smart_socket.QuickServer[Frame]
+	frameMax: U32
+}
+
+def SmartAmqpServer {
+	/// Creates a `SmartAmqpServer` with `opts` and `processor`.
+	pub fun New(opts: SmartTransportOptions, processor: smart_socket.MessageProcessor[Frame]) -> SmartAmqpServer {
+		let proto = AmqpProtocol(opts.frameMax)
+		let srv = smart_socket.QuickServer[Frame]
+			.New(proto, processor)
+			.WithOptions(opts.ToServerOptions())
+		SmartAmqpServer{ inner: srv; frameMax: opts.frameMax }
+	}
+
+	/// Enables pure-Lin TLS 1.3 via `smart_socket.CustomTransport`.
+	pub fun WithTls(self, cfg: tls.TlsServerConfig) -> SmartAmqpServer {
+		SmartAmqpServer{ inner: WithAmqpTlsServer(self.inner, cfg); frameMax: self.frameMax }
+	}
+
+	/// Appends a `smart_socket.Plugin[Frame]` (e.g., `AmqpHeartbeatPlugin` or `MonitorPlugin`).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[Frame]) -> SmartAmqpServer {
+		SmartAmqpServer{ inner: self.inner.AddPlugin(plugin); frameMax: self.frameMax }
+	}
+
+	/// Binds on `host:port` (pass `0u16` for an ephemeral port) and starts accepting connections.
+	pub fun Start(var self, host: String, port: U16) -> U16 ! AmqpError {
+		match self.inner.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapSocketErr(e))
+		}
+		match self.inner.Start() {
+			.Ok(_) => .Ok(self.inner.Port())
+			.Err(e) => .Err(MapSocketErr(e))
+		}
+	}
+
+	/// Returns a zero-allocation snapshot of server counters.
+	pub fun Monitor(self) -> smart_socket.MonitorSnapshot {
+		self.inner.Monitor()
+	}
+
+	/// Gracefully stops accepting connections and shuts down active sessions.
+	pub fun Shutdown(var self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// High-level AMQP 0-9-1 frame client backed by `smart_socket.QuickClient[Frame]`.
+pub struct SmartAmqpClient {
+	client: smart_socket.QuickClient[Frame]
+	session: ?smart_socket.Session
+	rxCh: Channel[Frame]
+	frameMax: U32
+}
+
+def SmartAmqpClient {
+	/// Creates a `SmartAmqpClient` with bounded inbound frame queue capacity `rxCap`.
+	pub fun New(opts: SmartTransportOptions, rxCap: I64) -> SmartAmqpClient {
+		let cap = if rxCap > 0 { rxCap } else { 64 }
+		let rxCh = Channel[Frame].New(cap)
+		let proto = AmqpProtocol(opts.frameMax)
+		let proc = smart_socket.MessageProcessor[Frame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		let cli = smart_socket.QuickClient[Frame]
+			.New(proto, proc)
+			.WithOptions(opts.ToServerOptions())
+		SmartAmqpClient{
+			client: cli
+			session: .None
+			rxCh: rxCh
+			frameMax: opts.frameMax
+		}
+	}
+
+	/// Appends a `smart_socket.Plugin[Frame]` (e.g., `AmqpHeartbeatPlugin`).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[Frame]) -> SmartAmqpClient {
+		SmartAmqpClient{
+			client: self.client.AddPlugin(plugin)
+			session: self.session
+			rxCh: self.rxCh
+			frameMax: self.frameMax
+		}
+	}
+
+	/// Connects to an AMQP endpoint (`"host:port"`).
+	pub fun Connect(var self, addr: String) -> Unit ! AmqpError {
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapSocketErr(e))
+		}
+	}
+
+	/// Returns the active `smart_socket.Session`, if connected.
+	pub fun Session(self) -> ?smart_socket.Session {
+		self.session
+	}
+
+	/// Encodes and sends a single `Frame` via zero-copy `WriteOwned`.
+	pub fun SendFrame(self, frame: Frame) -> Unit ! AmqpError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(AmqpError.Client("amqp smart-client not connected"))
+		}
+		var wire = try EncodeFrameWithMax(frame, self.frameMax)
+		match sess.WriteOwned(var wire) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketErr(e))
+		}
+	}
+
+	/// Enqueues a pre-encoded `SharedBytes` AMQP frame or multi-frame publish with zero copies.
+	pub fun SendShared(self, shared: smart_socket.SharedBytes) -> Unit ! AmqpError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(AmqpError.Client("amqp smart-client not connected"))
+		}
+		WriteAmqpShared(sess, shared)
+	}
+
+	/// Waits until all queued outbound writes have been flushed to the socket.
+	pub fun Flush(self, timeoutMs: I64) -> Unit ! AmqpError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(AmqpError.Client("amqp smart-client not connected"))
+		}
+		match sess.Flush(timeoutMs) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketErr(e))
+		}
+	}
+
+	/// Waits up to `timeoutMs` for the next decoded AMQP `Frame`.
+	pub fun RecvFrame(self, timeoutMs: I64) -> Frame ! AmqpError {
+		match self.rxCh.RecvTimeoutMs(timeoutMs) {
+			.Ok(f) => .Ok(f)
+			.Empty => .Err(AmqpError.Client("amqp smart-client: timed out waiting for frame"))
+			.Closed => .Err(AmqpError.Client("amqp smart-client: inbound channel closed"))
+		}
+	}
+
+	/// Closes the client immediately and joins background I/O coroutines.
+	pub fun Close(var self) {
+		self.client.Close()
+		self.session = .None
+	}
+
+	/// Gracefully drains outbound writes before closing.
+	pub fun CloseGraceful(var self) {
+		self.client.CloseGraceful()
+		self.session = .None
+	}
+}
+
+/// Runs a client-side `CustomTransport` (such as a verified TLS 1.3 `TlsStream`)
+/// through the `smart_socket` AMQP framing loop.
+pub fun RunAmqpCustomSession(
+	session: smart_socket.Session,
+	transport: smart_socket.CustomTransport,
+	opts: SmartTransportOptions,
+	plugins: List[smart_socket.Plugin[Frame]],
+	processor: smart_socket.MessageProcessor[Frame],
+) {
+	smart_socket.RunCustomSession[Frame](
+		session,
+		transport,
+		opts.ToServerOptions(),
+		AmqpProtocol(opts.frameMax),
+		plugins,
+		processor,
+	)
+}

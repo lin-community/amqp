@@ -16,6 +16,10 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 - **Unified Plaintext / TLS 1.3 Transport** (`src/transport.lin`):
   - `Transport.Plain(net.TcpStream)` / `Transport.Tls(tls.TlsStream)` with zero-copy `std.net` v2 reads/writes (`ReadInto`, `io.WriteAll`, IPv4/IPv6 resolution, read-buffer head-offset compaction).
   - Default TLS verification against system roots (or a custom `rootCaPem` bundle) and the configured `serverName`/`host`; invalid certs, hostname mismatches, and plaintext downgrade attempts are rejected.
+- **`smart-socket ^0.2.3` High-Performance Transport Adapter** (`src/smart_transport.lin`, `@file:When(BuildTarget.HAS_NET)`):
+  - `AmqpProtocol(frameMax)` implementing `smart_socket.Protocol[Frame]` with direct zero-copy `ReadBuffer` header/`0xCE` probing and fail-fast `frameMax` validation.
+  - Zero-copy `SharedBytes` single-frame, coalesced multi-frame `Basic.Publish`, and multi-session fan-out (`EncodeAmqpFrameShared`, `EncodeAmqpPublishShared`, `WriteAmqpShared`, `BroadcastAmqpShared`).
+  - Idle AMQP heartbeat plugin (`AmqpHeartbeatPlugin`), bounded backpressure options (`SmartTransportOptions`), TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithAmqpTlsServer`), and `SmartAmqpServer` / `SmartAmqpClient`.
 - **High-Level `std.net` Client (`AmqpConn` & `AmqpChannel`, `src/client.lin`)**:
   - `AmqpConn`: `Connect`, `ConnectUrl`, `FromStream` (plaintext), `FromTransport` (plaintext or pre-negotiated TLS), `OpenChannel` (multi-channel multiplexing over one connection), `SendHeartbeat` (plus automatic heartbeat replies), `Close`.
   - `AmqpChannel`: `ExchangeDeclare`, `ExchangeDelete`, `QueueDeclare`, `QueueBind`, `QueueUnbind`, `QueuePurge`, `QueueDelete`, `Qos`, `ConfirmSelect`, `Publish` (with automatic publisher confirm wait when enabled), `PublishAsync`, `WaitForConfirm`, `BasicGet`, `BasicConsume`, `BasicCancel`, `NextDelivery`, `Ack`, `Nack`, `Reject`, `TakeReturnedMessages`, `Close`.

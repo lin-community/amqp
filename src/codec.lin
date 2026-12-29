@@ -49,7 +49,7 @@ pub const MAX_FRAME_MAX: U32 = 16777216 as U32
 
 // --- Byte & String Utilities ---
 //
-// TODO(AMQP-5): these local helpers duplicate `lin-community/bytes`
+// Note(AMQP-5): these local helpers duplicate `lin-community/bytes`
 // (`AppendString`, `ToStringBytes`, `FromStringBytes`, `EqualBytes`, `AppendRange`,
 // `AppendList`). `bytes` is not yet published to a registry and package path
 // dependencies are forbidden, so they stay in-package until `bytes` is released.
