@@ -1,5 +1,7 @@
 # amqp
 
+[English](README.md) | 简体中文
+
 面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin AMQP 0-9-1（RabbitMQ）协议编解码器与明文/TLS 1.3 客户端。
 
 ## 功能特性

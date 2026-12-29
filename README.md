@@ -1,5 +1,7 @@
 # amqp
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
@@ -22,7 +24,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 
 ```toml
 [dependencies]
-"lin-community/amqp" = "0.1.4"
+"lin-community/amqp" = "None0.1.7"
 ```
 
 ```bash
