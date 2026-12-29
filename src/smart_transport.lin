@@ -173,6 +173,60 @@ pub fun EncodeAmqpHeartbeatShared() -> smart_socket.SharedBytes {
 	smart_socket.SharedBytes.FromOwned(var hb)
 }
 
+/// Sends a single AMQP 0-9-1 frame as a zero-copy 3-segment vectored write
+/// (`[7B header, payload, 0xCE]`) via `smart_socket.Session.WriteVectoredSegments`.
+pub fun WriteAmqpFrameVectored(
+	session: smart_socket.Session,
+	frameType: FrameType,
+	channel: U16,
+	var payload: List[U8],
+	frameMax: U32,
+) -> Unit ! AmqpError {
+	let limit = EffectiveFrameMax(frameMax)
+	let payloadLen = payload.Len()
+	if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
+		return .Err(AmqpError.Protocol("amqp: frame size exceeds frame-max " + limit.ToString()))
+	}
+	let hdr = List[U8].WithCapacity(7)
+	PushFrameHeader(hdr, frameType, channel, payloadLen)
+	let endByte: List[U8] = [FRAME_END]
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(hdr))
+	if payloadLen > 0 {
+		segs.Push(.Owned(payload))
+	}
+	segs.Push(.Owned(endByte))
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketErr(e))
+	}
+}
+
+/// Sends an AMQP 0-9-1 `Body` payload using zero-copy vectored I/O when it fits in one frame
+/// (splitting across `frameMax` frames otherwise).
+pub fun WriteAmqpBodyFrameVectored(
+	session: smart_socket.Session,
+	channel: U16,
+	var body: List[U8],
+	frameMax: U32,
+) -> Unit ! AmqpError {
+	let limit = EffectiveFrameMax(frameMax)
+	let maxPayload = limit - FRAME_OVERHEAD
+	if body.Len() <= maxPayload {
+		return WriteAmqpFrameVectored(session, .Body, channel, var body, frameMax)
+	}
+	var off: I64 = 0
+	for off < body.Len() {
+		let rem = body.Len() - off
+		let take = if rem > maxPayload { maxPayload } else { rem }
+		var chunk = List[U8].WithCapacity(take)
+		chunk.AppendSlice(body[off..off + take])
+		try WriteAmqpFrameVectored(session, .Body, channel, var chunk, frameMax)
+		off += take
+	}
+	.Ok(.())
+}
+
 /// Enqueues a pre-encoded `SharedBytes` AMQP frame or publish batch onto `session` with zero copies.
 pub fun WriteAmqpShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! AmqpError {
 	match session.WriteShared(shared) {
@@ -407,6 +461,17 @@ def SmartAmqpClient {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapSocketErr(e))
 		}
+	}
+
+	/// Takes ownership of `frame.payload` and sends it via zero-copy `WriteVectoredSegments`
+	/// (`[7B header, payload, 0xCE]`).
+	pub fun SendFrameVectored(self, var frame: Frame) -> Unit ! AmqpError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(AmqpError.Client("amqp smart-client not connected"))
+		}
+		var payload = frame.payload
+		WriteAmqpFrameVectored(sess, frame.frameType, frame.channel, var payload, self.frameMax)
 	}
 
 	/// Enqueues a pre-encoded `SharedBytes` AMQP frame or multi-frame publish with zero copies.

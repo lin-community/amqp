@@ -187,6 +187,26 @@ fun PublishAsyncLocked(
 		seqNo = (*ch).nextPublishSeqNo
 	}
 
+	let maxPayload = EffectiveFrameMax(frameMax) - FRAME_OVERHEAD
+	if body.Len() >= 256 && body.Len() <= maxPayload {
+		let prefix = try EncodePublishHeaderPrefix(
+			chId,
+			exchange,
+			routingKey,
+			mandatory,
+			immediate,
+			props,
+			body.Len(),
+			frameMax,
+		)
+		let endByte: Array[U8, 1] = [FRAME_END]
+		let bufs: Array[Slice[U8], 3] = [prefix.AsSlice(), body.AsSlice(), endByte.AsSlice()]
+		let s = (*conn).stream
+		match s.WriteVectored(bufs[0..3]) {
+			.Ok(_) => return .Ok(seqNo)
+			.Err(e) => return .Err(AmqpError.Client("amqp: vectored tcp send failed: " + e.ToString()))
+		}
+	}
 	// Assemble Method + Header + Body frames directly into one preallocated wire buffer.
 	let wire = try EncodePublishBytes(chId, exchange, routingKey, mandatory, immediate, props, body, frameMax)
 	try SendAllBytes((*conn).stream, wire)

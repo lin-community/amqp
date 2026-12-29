@@ -180,6 +180,22 @@ fun SendFrameRaw(conn: ^AmqpConnState, frame: Frame) -> Unit ! AmqpError {
 	if (*conn).closed {
 		return .Err(AmqpError.Client("amqp: connection is closed"))
 	}
+	let limit = EffectiveFrameMax((*conn).frameMax)
+	let payloadLen = frame.payload.Len()
+	if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
+		return .Err(AmqpError.Protocol("amqp: frame size exceeds frame-max " + limit.ToString()))
+	}
+	if payloadLen >= 256 {
+		let hdr: List[U8] = List[U8].WithCapacity(7)
+		PushFrameHeader(hdr, frame.frameType, frame.channel, payloadLen)
+		let endByte: Array[U8, 1] = [FRAME_END]
+		let bufs: Array[Slice[U8], 3] = [hdr.AsSlice(), frame.payload.AsSlice(), endByte.AsSlice()]
+		let s = (*conn).stream
+		return match s.WriteVectored(bufs[0..3]) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(AmqpError.Client("amqp: vectored tcp send failed: " + e.ToString()))
+		}
+	}
 	let wire = try EncodeFrameWithMax(frame, (*conn).frameMax)
 	SendAllBytes((*conn).stream, wire)
 }
@@ -498,5 +514,53 @@ pub fun EncodePublishBytes(
 
 	// 3. Content Body frames written directly into the same wire buffer.
 	EncodeBodyFramesInto(wire, channelId, body, frameMax)
+	.Ok(wire)
+}
+
+/// Encodes `Basic.Publish` Method + Content Header (carrying `bodyLen`) + the 7-byte Body
+/// frame header into a single small prefix buffer for zero-copy vectored writes (`writev`).
+pub fun EncodePublishHeaderPrefix(
+	channelId: U16,
+	exchange: String,
+	routingKey: String,
+	mandatory: Bool,
+	immediate: Bool,
+	props: BasicProperties,
+	bodyLen: I64,
+	frameMax: U32,
+) -> List[U8] ! AmqpError {
+	let frameLimit = EffectiveFrameMax(frameMax)
+	let wire: List[U8] = List[U8].WithCapacity(exchange.Len() + routingKey.Len() + 128)
+	let methodStart = wire.Len()
+	PushFrameHeader(wire, .Method, channelId, 0)
+	try EncodeMethodInto(wire, .BasicPublish(BasicPublishArgs{
+		exchange: exchange
+		routingKey: routingKey
+		mandatory: mandatory
+		immediate: immediate
+	}))
+	let methodPayloadLen = wire.Len() - methodStart - 7
+	if FRAME_OVERHEAD + methodPayloadLen > frameLimit {
+		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " +
+			(FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " +
+			frameLimit.ToString()))
+	}
+	try PutU32BEAt(wire, methodStart + 3, methodPayloadLen as U32)
+	wire.Push(FRAME_END)
+
+	let hdrStart = wire.Len()
+	PushFrameHeader(wire, .Header, channelId, 0)
+	try EncodeContentHeaderInto(wire, CLASS_BASIC, bodyLen as U64, props)
+	let hdrPayloadLen = wire.Len() - hdrStart - 7
+	if FRAME_OVERHEAD + hdrPayloadLen > frameLimit {
+		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() +
+			" exceeds frame-max " + frameLimit.ToString()))
+	}
+	try PutU32BEAt(wire, hdrStart + 3, hdrPayloadLen as U32)
+	wire.Push(FRAME_END)
+
+	if bodyLen > 0 {
+		PushFrameHeader(wire, .Body, channelId, bodyLen)
+	}
 	.Ok(wire)
 }

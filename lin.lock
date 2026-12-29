@@ -2,37 +2,29 @@
 version = 1
 
 [[package]]
-name = "crypto"
-git = "https://github.com/lin-community/crypto.git"
-requested = "version:^0.1.7"
-rev = "85d7ba96eff411ea767dd1dcc6301889638f0abc"
-pkg = "lin-community/crypto"
-version = "0.1.7"
-registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
-name = "hmac"
-git = "https://github.com/lin-community/hmac.git"
-requested = "version:^0.1.4"
-rev = "a1c6cbeb618120f64e3ab08c8d06fd84ba8ab402"
-pkg = "lin-community/hmac"
-version = "0.1.4"
-registry = "https://linlang-dev.github.io/packages"
-
-[[package]]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
-requested = "version:^0.1.1"
-rev = "8440f6ce2d775d2725aae8590311d59e6c9c1f35"
+requested = "version:>=0.2.0"
+rev = "17c72902259f8dff350af85aa3b6e82251c8ba3f"
 pkg = "lin-community/pqc"
-version = "0.1.1"
+version = "0.2.1"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "smart_socket"
+git = "https://github.com/lin-community/smart-socket.git"
+requested = "version:^0.2.3"
+rev = "6ac4de65a685b1b3402694127d0c369088efec6f"
+pkg = "lin-community/smart-socket"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
-requested = "version:>=0.2.0"
-rev = "1e8b2b88c0faf3bfdf649e7b650f3b40b5a0bb9a"
+requested = "version:>=0.5.0"
+rev = "c0a974dad215aa685d5df1d3dcb84e4dc759ffcc"
 pkg = "lin-community/tls"
-version = "0.2.0"
+version = "0.5.0"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["pqc"]

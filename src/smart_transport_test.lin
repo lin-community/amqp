@@ -382,3 +382,47 @@ fun BenchSmartAmqpReadBufferDecodeAndSharedBytes(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Test
+fun TestAmqpVectoredBodyFrame48KiB(t: ^testing.Test) {
+	let bodyLen: I64 = 49_152
+	let body = List[U8].WithCapacity(bodyLen)
+	var i: I64 = 0
+	for i < bodyLen {
+		body.Push((i * 37 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	let expectedFrame = Frame{ frameType: .Body; channel: 3u16; payload: body }
+	let expectedWire = t.AssertOk(EncodeFrameWithMax(expectedFrame, DEFAULT_FRAME_MAX))
+
+	let gotCh = Channel[Frame].New(4)
+	let proc = smart_socket.MessageProcessor[Frame].FromHandler { _sess, f =>
+		_ = gotCh.TrySend(f)
+	}
+	var srv = SmartAmqpServer.New(SmartTransportOptions.Default(), proc)
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = SmartAmqpClient.New(SmartTransportOptions.Default(), 4)
+	t.AssertOk(cli.Connect("127.0.0.1:" + port.ToString()))
+	defer {
+		cli.Close()
+	}
+	var sendFrame = Frame{ frameType: .Body; channel: 3u16; payload: body }
+	t.AssertOk(cli.SendFrameVectored(var sendFrame))
+	t.AssertOk(cli.Flush(5000))
+
+	let rxFrame = match gotCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		_ => {
+			t.Fail("timed out waiting for vectored AMQP frame")
+			return
+		}
+	}
+	t.Equal(rxFrame.frameType, FrameType.Body, "AMQP frameType mismatch")
+	t.Equal(rxFrame.channel, 3u16, "AMQP channel mismatch")
+	let rxWire = t.AssertOk(EncodeFrameWithMax(rxFrame, DEFAULT_FRAME_MAX))
+	t.Assert(rxWire.AsSlice() == expectedWire.AsSlice(), "WriteAmqpFrameVectored 48KiB byte mismatch")
+}
