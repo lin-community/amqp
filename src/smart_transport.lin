@@ -129,7 +129,7 @@ pub fun AmqpProtocol(frameMax: U32) -> smart_socket.Protocol[Frame] {
 			}
 			let payload = List[U8].WithCapacity(payloadLen)
 			if payloadLen > 0 {
-				payload.AppendSlice(buf.PeekSlice(7, 7 + payloadLen))
+				payload.AppendSlice(slice[7..7 + payloadLen])
 			}
 			buf.Consume(totalLen)
 			.Ok(.Some(Frame{ frameType: ftype; channel: channel; payload: payload }))

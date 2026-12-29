@@ -59,6 +59,48 @@ fun BenchPublishEncodeDecode1KB(b: ^testing.Bench) {
 			sb.Keep(frames)
 		}
 	}
+
+	let outBuf = List[U8].WithCapacity(wire.Len() + 64)
+	let bodySl = body.AsSlice()
+	b.Run("encode_publish_into_1kb") { sb =>
+		sb.SetBytes(body.Len())
+		sb.Iter { =>
+			match EncodePublishBytesInto(
+				outBuf,
+				1 as U16,
+				"orders.events",
+				"order.created",
+				true,
+				false,
+				props,
+				bodySl,
+				DEFAULT_FRAME_MAX,
+			) {
+				.Ok(_) => sb.Keep(outBuf.Len())
+				.Err(_) => {}
+			}
+		}
+	}
+
+	let wireSl = wire.AsSlice()
+	b.Run("decode_publish_spans_1kb") { sb =>
+		sb.SetBytes(wire.Len())
+		sb.Iter { =>
+			var pos: I64 = 0
+			var frames: I64 = 0
+			for pos < wireSl.Len() {
+				match DecodeFrameSpanWithMax(wireSl, pos, DEFAULT_FRAME_MAX) {
+					.Ok(.Some(sp)) => {
+						pos = sp.nextOffset
+						frames += 1
+					}
+					.Ok(.None) => break
+					.Err(_) => break
+				}
+			}
+			sb.Keep(frames)
+		}
+	}
 }
 
 @Bench

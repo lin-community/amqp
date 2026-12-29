@@ -290,9 +290,25 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 	let tag = tagRes.0
 	let pos = tagRes.1
 
+	if tag == b'S' {
+		let s = try DecodeLongString(buf, pos)
+		return .Ok(.(FieldValue.LongString(s.0), s.1))
+	}
 	if tag == b't' {
 		let b = try ReadU8At(buf, pos)
 		return .Ok(.(FieldValue.Bool(b.0 != 0 as U8), b.1))
+	}
+	if tag == b'I' {
+		let v = try ReadI32BEAt(buf, pos)
+		return .Ok(.(FieldValue.I32(v.0), v.1))
+	}
+	if tag == b'l' || tag == b'L' {
+		let v = try ReadI64BEAt(buf, pos)
+		return .Ok(.(FieldValue.I64(v.0), v.1))
+	}
+	if tag == b'F' {
+		let tblRes = try DecodeFieldTableAt(buf, pos, depth + 1)
+		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
 	}
 	if tag == b'b' {
 		let b = try ReadU8At(buf, pos)
@@ -310,17 +326,9 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 		let v = try ReadU16BEAt(buf, pos)
 		return .Ok(.(FieldValue.U16(v.0), v.1))
 	}
-	if tag == b'I' {
-		let v = try ReadI32BEAt(buf, pos)
-		return .Ok(.(FieldValue.I32(v.0), v.1))
-	}
 	if tag == b'i' {
 		let v = try ReadU32BEAt(buf, pos)
 		return .Ok(.(FieldValue.U32(v.0), v.1))
-	}
-	if tag == b'l' || tag == b'L' {
-		let v = try ReadI64BEAt(buf, pos)
-		return .Ok(.(FieldValue.I64(v.0), v.1))
 	}
 	if tag == b'f' {
 		let bits = try ReadU32BEAt(buf, pos)
@@ -329,10 +337,6 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 	if tag == b'd' {
 		let bits = try ReadU64BEAt(buf, pos)
 		return .Ok(.(FieldValue.F64(F64FromBits(bits.0)), bits.1))
-	}
-	if tag == b'S' {
-		let s = try DecodeLongString(buf, pos)
-		return .Ok(.(FieldValue.LongString(s.0), s.1))
 	}
 	if tag == b'x' {
 		let bs = try DecodeLongBytes(buf, pos)
@@ -366,10 +370,6 @@ fun DecodeFieldValueAt(buf: List[U8], offset: I64, depth: I64) -> struct(FieldVa
 	if tag == b'T' {
 		let ts = try ReadU64BEAt(buf, pos)
 		return .Ok(.(FieldValue.Timestamp(ts.0), ts.1))
-	}
-	if tag == b'F' {
-		let tblRes = try DecodeFieldTableAt(buf, pos, depth + 1)
-		return .Ok(.(FieldValue.FieldTable(tblRes.0), tblRes.1))
 	}
 	if tag == b'V' {
 		return .Ok(.(FieldValue.Void, pos))

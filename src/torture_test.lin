@@ -209,3 +209,80 @@ fun TestAmqpConcurrentTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 200 * 4)
 }
+
+@Test
+fun TestAmqpZeroAllocPublishIntoAndFrameSpanParityAndAdversarial(t: ^testing.Test) {
+	var headers = FieldTable.New()
+	headers.Set("x-trace", .LongString("trace-42"))
+	headers.Set("x-retry", .I32(2i32))
+	let props = BasicProperties.Empty()
+		.WithContentType("application/json")
+		.WithDeliveryMode(DELIVERY_MODE_PERSISTENT)
+		.WithHeaders(headers)
+	let body = StringToBytes("amqp-zero-alloc-span-payload-0123456789")
+	let legacy = t.AssertOk(EncodePublishBytes(3u16, "ex.orders", "order.paid", true, false, props, body, DEFAULT_FRAME_MAX))
+	let reused = List[U8].WithCapacity(256)
+	t.AssertOk(EncodePublishBytesInto(
+		reused,
+		3u16,
+		"ex.orders",
+		"order.paid",
+		true,
+		false,
+		props,
+		body.AsSlice(),
+		DEFAULT_FRAME_MAX,
+	))
+	t.Assert(BytesEqual(reused, legacy))
+
+	// Decode all 3 frames (Method, Header, Body) with DecodeFrameSpanWithMax.
+	var off: I64 = 0
+	var count: I64 = 0
+	var bodyFound = ""
+	for off < reused.Len() {
+		match t.AssertOk(DecodeFrameSpanWithMax(reused.AsSlice(), off, DEFAULT_FRAME_MAX)) {
+			.Some(sp) => {
+				t.Equal(sp.channel, 3u16)
+				if sp.frameType == .Body {
+					bodyFound = String.FromBytes(reused.AsSlice()[sp.payloadStart..sp.payloadStart + sp.payloadLen])
+				}
+				off = sp.nextOffset
+				count += 1
+			}
+			.None => t.Fail("unexpected partial frame")
+		}
+	}
+	t.Equal(count, 3)
+	t.Equal(bodyFound, "amqp-zero-alloc-span-payload-0123456789")
+
+	// Partial frame returns .Ok(.None)
+	let trunc = reused.AsSlice()[0..reused.Len() - 1]
+	let p1Off = match t.AssertOk(DecodeFrameSpanWithMax(trunc, 0, DEFAULT_FRAME_MAX)) {
+		.Some(sp) => sp.nextOffset
+		.None => {
+			t.Fail("expected method frame")
+			return
+		}
+	}
+	let p2Off = match t.AssertOk(DecodeFrameSpanWithMax(trunc, p1Off, DEFAULT_FRAME_MAX)) {
+		.Some(sp) => sp.nextOffset
+		.None => {
+			t.Fail("expected header frame")
+			return
+		}
+	}
+	let partialBody = t.AssertOk(DecodeFrameSpanWithMax(trunc, p2Off, DEFAULT_FRAME_MAX))
+	t.Assert(partialBody.IsNone())
+
+	// Fail-closed: channel-0 Body frame rejected
+	let ch0Body: List[U8] = [FRAME_BODY, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, b'a', FRAME_END]
+	t.Assert(DecodeFrameSpanWithMax(ch0Body.AsSlice(), 0, DEFAULT_FRAME_MAX).IsErr())
+
+	// Fail-closed: bad 0xCE end byte rejected
+	let badEnd: List[U8] = [FRAME_HEARTBEAT, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x00u8]
+	t.Assert(DecodeFrameSpanWithMax(badEnd.AsSlice(), 0, DEFAULT_FRAME_MAX).IsErr())
+
+	// Fail-closed: oversized frame exceeds MIN_FRAME_MAX
+	let over: List[U8] = [FRAME_BODY, 0u8, 1u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, FRAME_END]
+	t.Assert(DecodeFrameSpanWithMax(over.AsSlice(), 0, MIN_FRAME_MAX).IsErr())
+}

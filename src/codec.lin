@@ -3,7 +3,6 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
-import core.bits
 import core.mem
 
 // --- Protocol Constants ---
@@ -83,8 +82,13 @@ pub fun BytesToString(bytes: List[U8]) -> String {
 
 /// Converts a `String` into a `List[U8]` containing its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	AppendStringBytes(out, s)
+	let n = s.Len()
+	if n == 0 {
+		let empty: List[U8] = []
+		return empty
+	}
+	let out: List[U8] = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
 	out
 }
 
@@ -146,6 +150,8 @@ fun PushStringBytes(dst: List[U8], s: String) {
 /// `0` (AMQP "no specific limit") maps to `DEFAULT_FRAME_MAX`, values below
 /// `MIN_FRAME_MAX` are raised to the protocol minimum, and values above
 /// `MAX_FRAME_MAX` are clamped to the implementation's hard cap.
+@Inline
+@NoGC
 pub fun EffectiveFrameMax(frameMax: U32) -> I64 {
 	var effective = if frameMax == 0 as U32 {
 		DEFAULT_FRAME_MAX as I64
@@ -195,16 +201,19 @@ pub fun F64FromBits(bits: U64) -> F64 {
 	}
 }
 
+@Inline
 fun PushU16BE(buf: List[U8], v: U16) {
 	let u = v as U32
 	buf.Push(((u >> (8 as U32)) & (0xFF as U32)) as U8)
 	buf.Push((u & (0xFF as U32)) as U8)
 }
 
+@Inline
 fun PushI16BE(buf: List[U8], v: I16) {
 	PushU16BE(buf, v as U16)
 }
 
+@Inline
 fun PushU32BE(buf: List[U8], v: U32) {
 	buf.Push(((v >> (24 as U32)) & (0xFF as U32)) as U8)
 	buf.Push(((v >> (16 as U32)) & (0xFF as U32)) as U8)
@@ -213,6 +222,7 @@ fun PushU32BE(buf: List[U8], v: U32) {
 }
 
 /// Overwrites a big-endian `U32` at byte offset `off` in an existing buffer `buf`.
+@Inline
 pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Unit ! AmqpError {
 	if off < 0 || off > buf.Len() || buf.Len() - off < 4 {
 		return .Err(AmqpError.Protocol("amqp: PutU32BEAt offset out of bounds"))
@@ -225,6 +235,7 @@ pub fun PutU32BEAt(buf: List[U8], off: I64, v: U32) -> Unit ! AmqpError {
 }
 
 /// Reserves a big-endian `U32` length placeholder at the end of `buf`, returning its offset.
+@Inline
 fun ReserveU32BE(buf: List[U8]) -> I64 {
 	let pos = buf.Len()
 	buf.Push(0 as U8)
@@ -234,10 +245,12 @@ fun ReserveU32BE(buf: List[U8]) -> I64 {
 	pos
 }
 
+@Inline
 fun PushI32BE(buf: List[U8], v: I32) {
 	PushU32BE(buf, v as U32)
 }
 
+@Inline
 fun PushU64BE(buf: List[U8], v: U64) {
 	buf.Push(((v >> (56 as U64)) & (0xFF as U64)) as U8)
 	buf.Push(((v >> (48 as U64)) & (0xFF as U64)) as U8)
@@ -249,10 +262,12 @@ fun PushU64BE(buf: List[U8], v: U64) {
 	buf.Push((v & (0xFF as U64)) as U8)
 }
 
+@Inline
 fun PushI64BE(buf: List[U8], v: I64) {
 	PushU64BE(buf, v as U64)
 }
 
+@Inline
 fun ReadU8At(buf: List[U8], off: I64) -> struct(U8, I64) ! AmqpError {
 	if off < 0 || off >= buf.Len() {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U8"))
@@ -260,58 +275,50 @@ fun ReadU8At(buf: List[U8], off: I64) -> struct(U8, I64) ! AmqpError {
 	.Ok(.(buf[off], off + 1))
 }
 
+@Inline
 fun ReadU16BEAt(buf: List[U8], off: I64) -> struct(U16, I64) ! AmqpError {
 	if off < 0 || off > buf.Len() || buf.Len() - off < 2 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U16"))
 	}
-	// SAFETY: subtraction bound guarantees 2 readable bytes at `off`.
-	let raw = fixed (buf) {
-		unsafe {
-			let p = buf.AsPtr() as *U8
-			mem.ReadUnaligned[U16]((p + off) as *U16)
-		}
-	}
-	.Ok(.(bits.SwapBytes16(raw), off + 2))
+	let v = (((buf[off] as U32) << 8u32) | (buf[off + 1] as U32)) as U16
+	.Ok(.(v, off + 2))
 }
 
+@Inline
 fun ReadI16BEAt(buf: List[U8], off: I64) -> struct(I16, I64) ! AmqpError {
 	let r = try ReadU16BEAt(buf, off)
 	.Ok(.(r.0 as I16, r.1))
 }
 
+@Inline
 fun ReadU32BEAt(buf: List[U8], off: I64) -> struct(U32, I64) ! AmqpError {
 	if off < 0 || off > buf.Len() || buf.Len() - off < 4 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U32"))
 	}
-	// SAFETY: subtraction bound guarantees 4 readable bytes at `off`.
-	let raw = fixed (buf) {
-		unsafe {
-			let p = buf.AsPtr() as *U8
-			mem.ReadUnaligned[U32]((p + off) as *U32)
-		}
-	}
-	.Ok(.(bits.SwapBytes32(raw), off + 4))
+	let v = ((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+	.Ok(.(v, off + 4))
 }
 
+@Inline
 fun ReadI32BEAt(buf: List[U8], off: I64) -> struct(I32, I64) ! AmqpError {
 	let r = try ReadU32BEAt(buf, off)
 	.Ok(.(r.0 as I32, r.1))
 }
 
+@Inline
 fun ReadU64BEAt(buf: List[U8], off: I64) -> struct(U64, I64) ! AmqpError {
 	if off < 0 || off > buf.Len() || buf.Len() - off < 8 {
 		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading U64"))
 	}
-	// SAFETY: subtraction bound guarantees 8 readable bytes at `off`.
-	let raw = fixed (buf) {
-		unsafe {
-			let p = buf.AsPtr() as *U8
-			mem.ReadUnaligned[U64]((p + off) as *U64)
-		}
-	}
-	.Ok(.(bits.SwapBytes64(raw), off + 8))
+	let hi = ((buf[off] as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
+		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64)
+	let lo = ((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
+		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
+	.Ok(.(hi | lo, off + 8))
 }
 
+@Inline
 fun ReadI64BEAt(buf: List[U8], off: I64) -> struct(I64, I64) ! AmqpError {
 	let r = try ReadU64BEAt(buf, off)
 	.Ok(.(r.0 as I64, r.1))
@@ -320,55 +327,77 @@ fun ReadI64BEAt(buf: List[U8], off: I64) -> struct(I64, I64) ! AmqpError {
 // --- ShortString & LongString Codecs ---
 
 /// Encodes an AMQP 0-9-1 `short-string` (1-byte length <= 255 + bytes).
+@Inline
 pub fun EncodeShortString(buf: List[U8], s: String) -> Unit ! AmqpError {
-	if s.Len() > 255 {
-		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + s.Len().ToString() + ")"))
+	let n = s.Len()
+	if n > 255 {
+		return .Err(AmqpError.Protocol("amqp: short-string exceeds 255 bytes (" + n.ToString() + ")"))
 	}
-	buf.Reserve(1 + s.Len())
-	buf.Push(s.Len() as U8)
-	PushStringBytes(buf, s)
+	buf.Reserve(1 + n)
+	buf.Push(n as U8)
+	if n > 0 {
+		buf.AppendSlice(s.Bytes())
+	}
 	.Ok(.())
 }
 
-/// Decodes a length-prefixed AMQP `short-string` (1-byte length) or `long-string` (4-byte length).
-fun DecodeLengthPrefixedString(buf: List[U8], offset: I64, longForm: Bool) -> struct(String, I64) ! AmqpError {
-	if longForm {
-		let lenRes = try ReadU32BEAt(buf, offset)
-		return DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "long-string")
-	}
-	let lenRes = try ReadU8At(buf, offset)
-	DecodeStringBody(buf, lenRes.0 as I64, lenRes.1, "short-string")
-}
-
 /// Decodes an AMQP 0-9-1 `short-string` starting at `offset`.
+@Inline
 pub fun DecodeShortString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
-	DecodeLengthPrefixedString(buf, offset, false)
-}
-
-fun DecodeStringBody(buf: List[U8], slen: I64, start: I64, label: String) -> struct(String, I64) ! AmqpError {
-	if slen < 0 || start < 0 || start > buf.Len() || slen > buf.Len() - start {
-		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading " + label))
+	let n = buf.Len()
+	if offset < 0 || offset >= n {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading short-string"))
 	}
-	.Ok(.(BytesToStringRange(buf, start, start + slen), start + slen))
+	let slen = buf[offset] as I64
+	let start = offset + 1
+	if slen > n - start {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading short-string"))
+	}
+	if slen == 0 {
+		return .Ok(.("", start))
+	}
+	.Ok(.(String.FromBytes(buf[start..start + slen]), start + slen))
 }
 
 /// Encodes an AMQP 0-9-1 `long-string` (4-byte big-endian length + bytes).
+@Inline
 pub fun EncodeLongString(buf: List[U8], s: String) {
-	buf.Reserve(4 + s.Len())
-	PushU32BE(buf, s.Len() as U32)
-	PushStringBytes(buf, s)
+	let n = s.Len()
+	buf.Reserve(4 + n)
+	PushU32BE(buf, n as U32)
+	if n > 0 {
+		buf.AppendSlice(s.Bytes())
+	}
 }
 
 /// Encodes raw bytes as an AMQP 0-9-1 `long-string`.
+@Inline
 pub fun EncodeLongBytes(buf: List[U8], bs: List[U8]) {
-	buf.Reserve(4 + bs.Len())
-	PushU32BE(buf, bs.Len() as U32)
-	PushBytes(buf, bs)
+	let n = bs.Len()
+	buf.Reserve(4 + n)
+	PushU32BE(buf, n as U32)
+	if n > 0 {
+		buf.AppendSlice(bs.AsSlice())
+	}
 }
 
 /// Decodes an AMQP 0-9-1 `long-string` starting at `offset`.
+@Inline
 pub fun DecodeLongString(buf: List[U8], offset: I64) -> struct(String, I64) ! AmqpError {
-	DecodeLengthPrefixedString(buf, offset, true)
+	let n = buf.Len()
+	if offset < 0 || offset > n || n - offset < 4 {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string"))
+	}
+	let slen = (((buf[offset] as U32) << 24u32) | ((buf[offset + 1] as U32) << 16u32) |
+		((buf[offset + 2] as U32) << 8u32) | (buf[offset + 3] as U32)) as I64
+	let start = offset + 4
+	if slen < 0 || slen > n - start {
+		return .Err(AmqpError.Protocol("amqp: unexpected EOF reading long-string"))
+	}
+	if slen == 0 {
+		return .Ok(.("", start))
+	}
+	.Ok(.(String.FromBytes(buf[start..start + slen]), start + slen))
 }
 
 /// Decodes an AMQP 0-9-1 `long-string` into raw bytes starting at `offset`.

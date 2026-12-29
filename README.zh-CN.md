@@ -8,7 +8,7 @@
 
 - **100% 纯 Lin（`[pure]`）**：基于 Lin 标准库（`std.net` 与 `lin-community/tls`，通过 `@file:When(BuildTarget.HAS_NET)` 条件编译）。无需 C 或 librabbitmq FFI 依赖。
 - **目标无关的 AMQP 0-9-1 二进制编解码器**（`src/codec.lin`、`src/methods.lin`、`src/config.lin`、`src/error.lin`）：
-  - 协议头（`AMQP\x00\x00\x09\x01`）、线缆帧格式（`Method=1`、`Header=2`、`Body=3`、`Heartbeat=8`），严格校验 `0xCE` 帧尾标记，提供有界帧编解码（默认 `DEFAULT_FRAME_MAX` 131072、`MIN_FRAME_MAX` 4096、`MAX_FRAME_MAX` 16 MiB 硬上限；超限帧在缓冲前快速失败），并按协商的 `frameMax` 执行多帧消息体拆分与重组。
+  - 协议头（`AMQP\x00\x00\x09\x01`）、线缆帧格式（`Method=1`、`Header=2`、`Body=3`、`Heartbeat=8`），严格校验 `0xCE` 帧尾标记，提供有界帧编解码（默认 `DEFAULT_FRAME_MAX` 131072、`MIN_FRAME_MAX` 4096、`MAX_FRAME_MAX` 16 MiB 硬上限；超限帧在缓冲前快速失败）、零分配 `EncodePublishBytesInto` 与 `DecodeFrameSpanWithMax`（`FrameSpan`），并按协商的 `frameMax` 执行多帧消息体拆分与重组。
   - `ShortString`、`LongString`、`FieldValue`（`Bool`、`I8`/`I16`/`I32`/`I64`、`U8`/`U16`/`U32`、`F32`/`F64`、`LongString`、`ByteArray`、`Decimal`、`FieldArray`、`Timestamp`、嵌套 `FieldTable`、`Void`）与有序 `FieldTable` 编解码（兼容 RabbitMQ / AMQP 0-9-1 勘误类型标签）。
   - 完整的 `BasicProperties` 16 位存在位掩码编解码（`contentType`、`contentEncoding`、`headers`、`deliveryMode`、`priority`、`correlationId`、`replyTo`、`expiration`、`messageId`、`timestamp`、`msgType`、`userId`、`appId`、`clusterId`）。
   - 完整覆盖 `Connection.*`、`Channel.*`、`Exchange.*`、`Queue.*`、`Basic.*` 以及 RabbitMQ `Confirm.*`（`Confirm.Select` / `Confirm.SelectOk`）与 `Basic.Nack` 方法编解码。
@@ -105,6 +105,22 @@ fun ConnectTls() -> Unit ! amqp.AmqpError {
 	.Ok(.())
 }
 ```
+
+## 性能基准（Benchmarks）
+
+在 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.1.9` 基线与 `0.1.10`（`codec.lin` 无 GC pin 大端读取、`AmqpProtocol` 直接切片拷贝与零分配 `EncodePublishBytesInto` / `DecodeFrameSpanWithMax`）：
+
+| 基准项 | `0.1.9` 中位数 | `0.1.10` 中位数 | `0.1.10` 吞吐 | `0.1.10` 分配 | 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.6 us` | `1.5 us` | `637.8 MB/s` | `1.3 KB / 2` | `1.07×` |
+| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb`（零分配） | `1.6 us`* | `1.2 us` | `826.0 MB/s` | `0 B / 0` | `1.33×` |
+| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.2 us` | `956.1 ns` | `1.13 GB/s` | `1.3 KB / 6` | `1.26×` |
+| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb`（零分配） | `1.2 us`* | `158.7 ns` | `6.81 GB/s` | `0 B / 0` | `7.56×` |
+| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `3.4 us` | `2.8 us` | `49.7 MB/s` | `958 B / 19` | `1.21×` |
+| `BenchAmqpFieldTableEncodeDecode` | `3.9 us` | `3.6 us` | `17.2 MB/s` | `1.0 KB / 16` | `1.08×` |
+| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `390.3 ns` | `372.7 ns` | `112.6 MB/s` | `96 B / 2` | `1.05×` |
+
+*\*与 `0.1.9` 同 1 KiB 发布消息的分配式基线对比。*
 
 ## 测试
 

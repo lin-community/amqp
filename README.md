@@ -8,7 +8,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 
 - **100% Pure Lin (`[pure]`)**: Built on Lin's standard library (`std.net` and `lin-community/tls`, gated behind `@file:When(BuildTarget.HAS_NET)`). No C/librabbitmq FFI required.
 - **Target-Independent AMQP 0-9-1 Binary Codec** (`src/codec.lin`, `src/methods.lin`, `src/config.lin`, `src/error.lin`):
-  - Protocol header (`AMQP\x00\x00\x09\x01`), wire framing (`Method=1`, `Header=2`, `Body=3`, `Heartbeat=8`) with strict `0xCE` frame-end marker validation, bounded frame decoding/encoding (`DEFAULT_FRAME_MAX` 131072 default, `MIN_FRAME_MAX` 4096, `MAX_FRAME_MAX` 16 MiB hard cap; oversized declared frames fail fast before buffering), and multi-frame body splitting / reassembly respecting negotiated `frameMax`.
+  - Protocol header (`AMQP\x00\x00\x09\x01`), wire framing (`Method=1`, `Header=2`, `Body=3`, `Heartbeat=8`) with strict `0xCE` frame-end marker validation, bounded frame decoding/encoding (`DEFAULT_FRAME_MAX` 131072 default, `MIN_FRAME_MAX` 4096, `MAX_FRAME_MAX` 16 MiB hard cap; oversized declared frames fail fast before buffering), zero-allocation `EncodePublishBytesInto` and `DecodeFrameSpanWithMax` (`FrameSpan`), and multi-frame body splitting / reassembly respecting negotiated `frameMax`.
   - `ShortString`, `LongString`, `FieldValue` (`Bool`, `I8`/`I16`/`I32`/`I64`, `U8`/`U16`/`U32`, `F32`/`F64`, `LongString`, `ByteArray`, `Decimal`, `FieldArray`, `Timestamp`, nested `FieldTable`, `Void`) and ordered `FieldTable` codec (RabbitMQ / AMQP 0-9-1 errata type tags).
   - Full `BasicProperties` 16-bit presence bitmask codec (`contentType`, `contentEncoding`, `headers`, `deliveryMode`, `priority`, `correlationId`, `replyTo`, `expiration`, `messageId`, `timestamp`, `msgType`, `userId`, `appId`, `clusterId`).
   - Complete method codecs for `Connection.*`, `Channel.*`, `Exchange.*`, `Queue.*`, `Basic.*`, and RabbitMQ `Confirm.*` (`Confirm.Select` / `Confirm.SelectOk`) & `Basic.Nack`.
@@ -28,7 +28,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 
 ```toml
 [dependencies]
-"lin-community/amqp" = "None0.1.7"
+"lin-community/amqp" = "0.1.10"
 ```
 
 ```bash
@@ -107,6 +107,22 @@ fun ConnectTls() -> Unit ! amqp.AmqpError {
 	.Ok(.())
 }
 ```
+
+## Benchmarks
+
+Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1`), comparing `0.1.9` baseline against `0.1.10` (zero-pin big-endian reads in `codec.lin`, direct `ReadableSlice` payload copy in `AmqpProtocol`, and zero-alloc `EncodePublishBytesInto` / `DecodeFrameSpanWithMax`):
+
+| Benchmark | `0.1.9` Median | `0.1.10` Median | Throughput (`0.1.10`) | Allocs (`0.1.10`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.6 us` | `1.5 us` | `637.8 MB/s` | `1.3 KB / 2` | `1.07×` |
+| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb` (zero-alloc) | `1.6 us`* | `1.2 us` | `826.0 MB/s` | `0 B / 0` | `1.33×` |
+| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.2 us` | `956.1 ns` | `1.13 GB/s` | `1.3 KB / 6` | `1.26×` |
+| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb` (zero-alloc) | `1.2 us`* | `158.7 ns` | `6.81 GB/s` | `0 B / 0` | `7.56×` |
+| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `3.4 us` | `2.8 us` | `49.7 MB/s` | `958 B / 19` | `1.21×` |
+| `BenchAmqpFieldTableEncodeDecode` | `3.9 us` | `3.6 us` | `17.2 MB/s` | `1.0 KB / 16` | `1.08×` |
+| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `390.3 ns` | `372.7 ns` | `112.6 MB/s` | `96 B / 2` | `1.05×` |
+
+*\*Compared against the `0.1.9` allocating baseline over the identical 1 KiB publish message.*
 
 ## Testing
 

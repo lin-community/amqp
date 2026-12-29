@@ -125,23 +125,32 @@ pub fun DecodeFrame(buf: List[U8], offset: I64) -> ?struct(Frame, I64) ! AmqpErr
 	DecodeFrameWithMax(buf, offset, DEFAULT_FRAME_MAX)
 }
 
-/// Incrementally decodes one AMQP 0-9-1 frame using an explicit `frameMax` byte limit.
+/// Zero-copy span descriptor for a decoded AMQP 0-9-1 wire frame inside `buf`.
+pub struct FrameSpan {
+	pub frameType: FrameType
+	pub channel: U16
+	pub payloadStart: I64
+	pub payloadLen: I64
+	pub nextOffset: I64
+}
+
+/// Zero-allocation incremental AMQP 0-9-1 frame decoder over a raw byte slice `buf[offset..]`.
 ///
-/// The declared payload length is validated against the effective limit before waiting
-/// for the remaining bytes or slicing/allocating the payload, so malformed frames fail
-/// fast with an explicit protocol error instead of growing the read buffer unboundedly.
-pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct(Frame, I64) ! AmqpError {
-	if offset < 0 || offset > buf.Len() {
+/// Enforces all AMQP 0-9-1 invariants (`frameMax`, `0xCE` end marker, heartbeat channel 0 & empty
+/// payload, and channel-0 content header/body prohibition) with zero heap allocations.
+pub fun DecodeFrameSpanWithMax(buf: Slice[U8], offset: I64, frameMax: U32) -> ?FrameSpan ! AmqpError {
+	let n = buf.Len()
+	if offset < 0 || offset > n {
 		return .Err(AmqpError.Protocol("amqp: invalid frame decode offset"))
 	}
-	let avail = buf.Len() - offset
+	let avail = n - offset
 	if avail < 7 {
 		return .Ok(.None)
 	}
 	let ftype = try FrameType.FromU8(buf[offset])
-	let chRes = try ReadU16BEAt(buf, offset + 1)
-	let sizeRes = try ReadU32BEAt(buf, offset + 3)
-	let payloadLen = sizeRes.0 as I64
+	let channel = (((buf[offset + 1] as U32) << 8u32) | (buf[offset + 2] as U32)) as U16
+	let payloadLen = (((buf[offset + 3] as U32) << 24u32) | ((buf[offset + 4] as U32) << 16u32) |
+		((buf[offset + 5] as U32) << 8u32) | (buf[offset + 6] as U32)) as I64
 	let limit = EffectiveFrameMax(frameMax)
 	if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
 		return .Err(AmqpError.Protocol("amqp: frame size exceeds frame-max " + limit.ToString()))
@@ -154,14 +163,59 @@ pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct
 	if endByte != FRAME_END {
 		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + (endByte as I64).ToString()))
 	}
-	if ftype == .Heartbeat && (chRes.0 != 0 as U16 || payloadLen != 0) {
+	if ftype == .Heartbeat && (channel != 0 as U16 || payloadLen != 0) {
 		return .Err(AmqpError.Protocol("amqp: malformed heartbeat frame (must use channel 0 and empty payload)"))
 	}
-	if (ftype == .Header || ftype == .Body) && chRes.0 == 0 as U16 {
+	if (ftype == .Header || ftype == .Body) && channel == 0 as U16 {
+		return .Err(AmqpError.Protocol("amqp: content header/body frames are forbidden on channel 0"))
+	}
+	.Ok(.Some(FrameSpan{
+		frameType: ftype
+		channel: channel
+		payloadStart: offset + 7
+		payloadLen: payloadLen
+		nextOffset: offset + totalLen
+	}))
+}
+
+/// Incrementally decodes one AMQP 0-9-1 frame using an explicit `frameMax` byte limit.
+///
+/// The declared payload length is validated against the effective limit before waiting
+/// for the remaining bytes or slicing/allocating the payload, so malformed frames fail
+/// fast with an explicit protocol error instead of growing the read buffer unboundedly.
+pub fun DecodeFrameWithMax(buf: List[U8], offset: I64, frameMax: U32) -> ?struct(Frame, I64) ! AmqpError {
+	let n = buf.Len()
+	if offset < 0 || offset > n {
+		return .Err(AmqpError.Protocol("amqp: invalid frame decode offset"))
+	}
+	let avail = n - offset
+	if avail < 7 {
+		return .Ok(.None)
+	}
+	let ftype = try FrameType.FromU8(buf[offset])
+	let channel = (((buf[offset + 1] as U32) << 8u32) | (buf[offset + 2] as U32)) as U16
+	let payloadLen = (((buf[offset + 3] as U32) << 24u32) | ((buf[offset + 4] as U32) << 16u32) |
+		((buf[offset + 5] as U32) << 8u32) | (buf[offset + 6] as U32)) as I64
+	let limit = EffectiveFrameMax(frameMax)
+	if payloadLen < 0 || payloadLen > limit - FRAME_OVERHEAD {
+		return .Err(AmqpError.Protocol("amqp: frame size exceeds frame-max " + limit.ToString()))
+	}
+	let totalLen = FRAME_OVERHEAD + payloadLen
+	if avail < totalLen {
+		return .Ok(.None)
+	}
+	let endByte = buf[offset + 7 + payloadLen]
+	if endByte != FRAME_END {
+		return .Err(AmqpError.Protocol("amqp: invalid frame-end marker: expected 0xCE, got " + (endByte as I64).ToString()))
+	}
+	if ftype == .Heartbeat && (channel != 0 as U16 || payloadLen != 0) {
+		return .Err(AmqpError.Protocol("amqp: malformed heartbeat frame (must use channel 0 and empty payload)"))
+	}
+	if (ftype == .Header || ftype == .Body) && channel == 0 as U16 {
 		return .Err(AmqpError.Protocol("amqp: content header/body frames are forbidden on channel 0"))
 	}
 	let payload = SliceBytes(buf, offset + 7, offset + 7 + payloadLen)
-	.Ok(.Some(.(Frame{ frameType: ftype; channel: chRes.0; payload: payload }, offset + totalLen)))
+	.Ok(.Some(.(Frame{ frameType: ftype; channel: channel; payload: payload }, offset + totalLen)))
 }
 
 /// Appends a `FrameType.Body` frame header for `payloadLen` bytes of `body` directly into `out`,
@@ -243,6 +297,77 @@ pub fun ReassembleBodyFrames(frames: List[Frame], expectedSize: U64) -> List[U8]
 	.Ok(out)
 }
 
+/// Zero-allocation single-pass encoder for `Basic.Publish` + Content Header + multi-frame `Body`
+/// directly into cleared reusable buffer `out`, enforcing `frameMax`.
+pub fun EncodePublishBytesInto(
+	out: List[U8],
+	channelId: U16,
+	exchange: String,
+	routingKey: String,
+	mandatory: Bool,
+	immediate: Bool,
+	props: BasicProperties,
+	body: Slice[U8],
+	frameMax: U32,
+) -> Unit ! AmqpError {
+	let frameLimit = EffectiveFrameMax(frameMax)
+	let maxPayload = frameLimit - FRAME_OVERHEAD
+	let bodyLen = body.Len()
+	let bodyFrames = if bodyLen == 0 {
+		0
+	} else {
+		(bodyLen + maxPayload - 1) / maxPayload
+	}
+	let estimated = FRAME_OVERHEAD * (2 + bodyFrames) + bodyLen + exchange.Len() + routingKey.Len() + 128
+	out.Clear()
+	out.Reserve(estimated)
+
+	// 1. Method frame (Basic.Publish) with placeholder frame size backfilled after encoding.
+	let methodStart = out.Len()
+	PushFrameHeader(out, .Method, channelId, 0)
+	try EncodeMethodInto(out, .BasicPublish(BasicPublishArgs{
+		exchange: exchange
+		routingKey: routingKey
+		mandatory: mandatory
+		immediate: immediate
+	}))
+	let methodPayloadLen = out.Len() - methodStart - 7
+	if FRAME_OVERHEAD + methodPayloadLen > frameLimit {
+		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " +
+			(FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " +
+			frameLimit.ToString()))
+	}
+	try PutU32BEAt(out, methodStart + 3, methodPayloadLen as U32)
+	out.Push(FRAME_END)
+
+	// 2. Content Header frame with placeholder frame size backfilled after encoding.
+	let hdrStart = out.Len()
+	PushFrameHeader(out, .Header, channelId, 0)
+	try EncodeContentHeaderInto(out, CLASS_BASIC, bodyLen as U64, props)
+	let hdrPayloadLen = out.Len() - hdrStart - 7
+	if FRAME_OVERHEAD + hdrPayloadLen > frameLimit {
+		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() +
+			" exceeds frame-max " + frameLimit.ToString()))
+	}
+	try PutU32BEAt(out, hdrStart + 3, hdrPayloadLen as U32)
+	out.Push(FRAME_END)
+
+	// 3. Content Body frames written directly from `body` slice into `out`.
+	var off: I64 = 0
+	for off < bodyLen {
+		let end = if off + maxPayload > bodyLen {
+			bodyLen
+		} else {
+			off + maxPayload
+		}
+		PushFrameHeader(out, .Body, channelId, end - off)
+		out.AppendSlice(body[off..end])
+		out.Push(FRAME_END)
+		off = end
+	}
+	.Ok(.())
+}
+
 /// Encodes `Basic.Publish` + Content Header + Body frames into a single wire buffer
 /// (single-pass encoding with in-place frame-length backfilling), enforcing `frameMax`.
 pub fun EncodePublishBytes(
@@ -264,38 +389,6 @@ pub fun EncodePublishBytes(
 	}
 	let estimated = FRAME_OVERHEAD * (2 + bodyFrames) + body.Len() + exchange.Len() + routingKey.Len() + 128
 	let wire: List[U8] = List[U8].WithCapacity(estimated)
-
-	// 1. Method frame (Basic.Publish) with placeholder frame size backfilled after encoding.
-	let methodStart = wire.Len()
-	PushFrameHeader(wire, .Method, channelId, 0)
-	try EncodeMethodInto(wire, .BasicPublish(BasicPublishArgs{
-		exchange: exchange
-		routingKey: routingKey
-		mandatory: mandatory
-		immediate: immediate
-	}))
-	let methodPayloadLen = wire.Len() - methodStart - 7
-	if FRAME_OVERHEAD + methodPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: Basic.Publish method frame size " +
-			(FRAME_OVERHEAD + methodPayloadLen).ToString() + " exceeds frame-max " +
-			frameLimit.ToString()))
-	}
-	try PutU32BEAt(wire, methodStart + 3, methodPayloadLen as U32)
-	wire.Push(FRAME_END)
-
-	// 2. Content Header frame with placeholder frame size backfilled after encoding.
-	let hdrStart = wire.Len()
-	PushFrameHeader(wire, .Header, channelId, 0)
-	try EncodeContentHeaderInto(wire, CLASS_BASIC, body.Len() as U64, props)
-	let hdrPayloadLen = wire.Len() - hdrStart - 7
-	if FRAME_OVERHEAD + hdrPayloadLen > frameLimit {
-		return .Err(AmqpError.Protocol("amqp: content header frame size " + (FRAME_OVERHEAD + hdrPayloadLen).ToString() +
-			" exceeds frame-max " + frameLimit.ToString()))
-	}
-	try PutU32BEAt(wire, hdrStart + 3, hdrPayloadLen as U32)
-	wire.Push(FRAME_END)
-
-	// 3. Content Body frames written directly into the same wire buffer.
-	EncodeBodyFramesInto(wire, channelId, body, frameMax)
+	try EncodePublishBytesInto(wire, channelId, exchange, routingKey, mandatory, immediate, props, body.AsSlice(), frameMax)
 	.Ok(wire)
 }
