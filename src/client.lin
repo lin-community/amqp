@@ -60,7 +60,15 @@ pub struct PublisherConfirm {
 }
 
 @When(BuildTarget.HAS_THREADS)
-alias ConnLock = Channel[Bool]
+struct ConnLockState {
+	locked: Bool
+	waiters: List[Channel[Unit]]
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct ConnLock {
+	mu: Mutex[ConnLockState]
+}
 
 @When(!BuildTarget.HAS_THREADS)
 alias ConnLock = Bool
@@ -104,13 +112,11 @@ const READ_BUF_COMPACT_THRESHOLD: I64 = 65536
 const QUEUE_COMPACT_THRESHOLD: I64 = 64
 const MAX_CHANNEL_ID: I64 = 65535
 
-// ISSUE-037 workaround: use a per-connection `Channel[Bool]` semaphore (seeded with one token)
-// instead of atomic spinlocks so `--race` recognizes synchronization on shared connection state.
 @When(BuildTarget.HAS_THREADS)
 fun NewConnLock() -> ConnLock {
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
-	sem
+	ConnLock{
+		mu: Mutex[ConnLockState].New(ConnLockState{ locked: false; waiters: [] })
+	}
 }
 
 @When(!BuildTarget.HAS_THREADS)
@@ -120,14 +126,39 @@ fun NewConnLock() -> ConnLock {
 
 @When(BuildTarget.HAS_THREADS)
 fun LockConn(conn: ^AmqpConnState) {
-	let sem = (*conn).lock
-	_ = <-sem
+	let waitCh: ?Channel[Unit] = (*conn).lock.mu.With { st =>
+		if !(*st).locked {
+			(*st).locked = true
+			return .None
+		}
+		let ch = Channel[Unit].New(1)
+		(*st).waiters.Push(ch)
+		.Some(ch)
+	}
+	if let .Some(ch) = waitCh {
+		_ = <-ch
+	}
 }
 
 @When(BuildTarget.HAS_THREADS)
 fun UnlockConn(conn: ^AmqpConnState) {
-	let sem = (*conn).lock
-	_ = sem.TrySend(true)
+	let nextCh: ?Channel[Unit] = (*conn).lock.mu.With { st =>
+		if (*st).waiters.Len() > 0 {
+			let ch = (*st).waiters[0]
+			var i: I64 = 1
+			for i < (*st).waiters.Len() {
+				(*st).waiters[i - 1] = (*st).waiters[i]
+				i += 1
+			}
+			_ = (*st).waiters.Pop()
+			return .Some(ch)
+		}
+		(*st).locked = false
+		.None
+	}
+	if let .Some(ch) = nextCh {
+		_ = ch.TrySend(.())
+	}
 }
 
 @When(!BuildTarget.HAS_THREADS)

@@ -28,7 +28,7 @@ Pure-Lin AMQP 0-9-1 (RabbitMQ) wire protocol codec and plaintext/TLS 1.3 client 
 
 ```toml
 [dependencies]
-"lin-community/amqp" = "0.1.10"
+"lin-community/amqp" = "0.1.12"
 ```
 
 ```bash
@@ -110,35 +110,35 @@ fun ConnectTls() -> Unit ! amqp.AmqpError {
 
 ## Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, `Lin 0.22.0-rc.1`), comparing `0.1.9` baseline against `0.1.10` (zero-pin big-endian reads in `codec.lin`, direct `ReadableSlice` payload copy in `AmqpProtocol`, and zero-alloc `EncodePublishBytesInto` / `DecodeFrameSpanWithMax`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` (`aarch64-macos`, `Lin 0.22.0`):
 
-| Benchmark | `0.1.9` Median | `0.1.10` Median | Throughput (`0.1.10`) | Allocs (`0.1.10`) | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.6 us` | `1.5 us` | `637.8 MB/s` | `1.3 KB / 2` | `1.07×` |
-| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb` (zero-alloc) | `1.6 us`* | `1.2 us` | `826.0 MB/s` | `0 B / 0` | `1.33×` |
-| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.2 us` | `956.1 ns` | `1.13 GB/s` | `1.3 KB / 6` | `1.26×` |
-| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb` (zero-alloc) | `1.2 us`* | `158.7 ns` | `6.81 GB/s` | `0 B / 0` | `7.56×` |
-| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `3.4 us` | `2.8 us` | `49.7 MB/s` | `958 B / 19` | `1.21×` |
-| `BenchAmqpFieldTableEncodeDecode` | `3.9 us` | `3.6 us` | `17.2 MB/s` | `1.0 KB / 16` | `1.08×` |
-| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `390.3 ns` | `372.7 ns` | `112.6 MB/s` | `96 B / 2` | `1.05×` |
-
-*\*Compared against the `0.1.9` allocating baseline over the identical 1 KiB publish message.*
+| Benchmark | `0.1.12` Median | Throughput | Allocs |
+| --- | ---: | ---: | ---: |
+| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.8 us` | `556.1 MB/s` | `1.3 KB / 2` |
+| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb` (zero-alloc) | `1.3 us` | `761.0 MB/s` | **`0 B / 0`** |
+| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.1 us` | `1001.4 MB/s` | `1.3 KB / 6` |
+| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb` (zero-alloc) | `174.5 ns` | `6.20 GB/s` | **`0 B / 0`** |
+| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `2.9 us` | `48.2 MB/s` | `959 B / 19` |
+| `BenchTransportPlainLoopback/plain_loopback_roundtrip_256b` | `8.9 us` | `27.4 MB/s` | **`0 B / 0`** |
+| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `399.2 ns` | `105.1 MB/s` | `96 B / 2` |
 
 ## Testing
 
 Default `lin test` runs 100% offline (unit tests + in-process loopback plaintext/TLS mock AMQP 0-9-1 broker):
 
 ```bash
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
-lin test --no-cache --race
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
 ```
 
 Benchmarks:
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```
 
 To run the optional live RabbitMQ integration test against a local broker (e.g. `docker run --rm -p 5672:5672 rabbitmq:4-alpine`):

@@ -5,26 +5,26 @@ version = 1
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "0110637cbefb8baa5005529a9624f7feb5946512"
+rev = "f911911a819c7fe4b0daafbfc1167fc91168328e"
 pkg = "lin-community/pqc"
-version = "0.2.5"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "b07cb5adc70e85a88730c32eeef9bf3fc8f060b3"
+rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
 pkg = "lin-community/smart-socket"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "6c90be2a6df6f8ea8a85ed13ee0b8308b1f0128b"
+rev = "0c4afad6ffafc5a429ea908b55f1c18a10c14178"
 pkg = "lin-community/tls"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]

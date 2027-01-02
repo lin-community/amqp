@@ -108,35 +108,35 @@ fun ConnectTls() -> Unit ! amqp.AmqpError {
 
 ## 性能基准（Benchmarks）
 
-在 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.1.9` 基线与 `0.1.10`（`codec.lin` 无 GC pin 大端读取、`AmqpProtocol` 直接切片拷贝与零分配 `EncodePublishBytesInto` / `DecodeFrameSpanWithMax`）：
+在 `aarch64-macos`（`Lin 0.22.0`）下使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测：
 
-| 基准项 | `0.1.9` 中位数 | `0.1.10` 中位数 | `0.1.10` 吞吐 | `0.1.10` 分配 | 加速比 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.6 us` | `1.5 us` | `637.8 MB/s` | `1.3 KB / 2` | `1.07×` |
-| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb`（零分配） | `1.6 us`* | `1.2 us` | `826.0 MB/s` | `0 B / 0` | `1.33×` |
-| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.2 us` | `956.1 ns` | `1.13 GB/s` | `1.3 KB / 6` | `1.26×` |
-| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb`（零分配） | `1.2 us`* | `158.7 ns` | `6.81 GB/s` | `0 B / 0` | `7.56×` |
-| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `3.4 us` | `2.8 us` | `49.7 MB/s` | `958 B / 19` | `1.21×` |
-| `BenchAmqpFieldTableEncodeDecode` | `3.9 us` | `3.6 us` | `17.2 MB/s` | `1.0 KB / 16` | `1.08×` |
-| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `390.3 ns` | `372.7 ns` | `112.6 MB/s` | `96 B / 2` | `1.05×` |
-
-*\*与 `0.1.9` 同 1 KiB 发布消息的分配式基线对比。*
+| 基准项 | `0.1.12` 中位数 | 吞吐 | 分配 |
+| --- | ---: | ---: | ---: |
+| `BenchPublishEncodeDecode1KB/encode_publish_1kb` | `1.8 us` | `556.1 MB/s` | `1.3 KB / 2` |
+| `BenchPublishEncodeDecode1KB/encode_publish_into_1kb`（零分配） | `1.3 us` | `761.0 MB/s` | **`0 B / 0`** |
+| `BenchPublishEncodeDecode1KB/decode_publish_1kb` | `1.1 us` | `1001.4 MB/s` | `1.3 KB / 6` |
+| `BenchPublishEncodeDecode1KB/decode_publish_spans_1kb`（零分配） | `174.5 ns` | `6.20 GB/s` | **`0 B / 0`** |
+| `BenchMethodAndFieldTableCodec/decode_queue_declare` | `2.9 us` | `48.2 MB/s` | `959 B / 19` |
+| `BenchTransportPlainLoopback/plain_loopback_roundtrip_256b` | `8.9 us` | `27.4 MB/s` | **`0 B / 0`** |
+| `BenchSmartAmqpReadBufferDecodeAndSharedBytes/readbuffer_decode` | `399.2 ns` | `105.1 MB/s` | `96 B / 2` |
 
 ## 测试
 
 默认 `lin test` 完全离线运行（包含单元测试与进程内环回明文/TLS 模拟 AMQP 0-9-1 Broker）：
 
 ```bash
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
-lin test --no-cache --race
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
 ```
 
 基准测试：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 3 --time 100ms .
 ```
 
 如需针对本地真实 RabbitMQ Broker 运行可选集成测试（例如 `docker run --rm -p 5672:5672 rabbitmq:4-alpine`）：
